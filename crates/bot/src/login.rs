@@ -13,6 +13,7 @@ use teloxide::types::{ChatKind, InlineKeyboardButton, InlineKeyboardMarkup, Inpu
 use teloxide::utils::html;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub type LoginDialogue = Dialogue<LoginState, InMemStorage<LoginState>>;
 
@@ -25,6 +26,7 @@ pub enum LoginState {
     #[default]
     Idle,
     InProgress {
+        session_id: Uuid,
         extractor_id: String,
         session: AuthSession,
         secret: bool,
@@ -111,6 +113,7 @@ pub async fn begin(
         }
     };
     let secret = matches!(challenge, AuthChallenge::AskText { secret: true, .. });
+    let session_id = Uuid::new_v4();
     let cancel = CancellationToken::new();
     let poll_interval = match &challenge {
         AuthChallenge::ShowQr { poll_interval, .. } => Some(*poll_interval),
@@ -128,6 +131,7 @@ pub async fn begin(
     tracing::info!(extractor = ext.id(), %method, elapsed_ms = requested.elapsed().as_millis(), "login challenge sent");
     dialogue
         .update(LoginState::InProgress {
+            session_id,
             extractor_id: ext.id().into(),
             session: session.clone(),
             secret,
@@ -148,6 +152,7 @@ pub async fn begin(
                 chat,
                 app,
                 dialogue,
+                session_id,
                 extractor_id,
                 session,
                 global,
@@ -204,6 +209,7 @@ pub async fn on_text(
         .flatten()
         .unwrap_or(LoginState::Idle);
     let LoginState::InProgress {
+        session_id,
         extractor_id,
         mut session,
         secret,
@@ -246,12 +252,12 @@ pub async fn on_text(
     }
     let Some(ext) = app.registry.by_id(&extractor_id) else {
         cancel.cancel();
-        dialogue.update(LoginState::Idle).await.ok();
+        clear_if_owner(&dialogue, session_id).await;
         return Ok(());
     };
     let Some(auth) = ext.auth() else {
         cancel.cancel();
-        dialogue.update(LoginState::Idle).await.ok();
+        clear_if_owner(&dialogue, session_id).await;
         return Ok(());
     };
     match auth.advance(&mut session, AuthInput::Text(text)).await {
@@ -260,6 +266,7 @@ pub async fn on_text(
             render_challenge(&bot, msg.chat.id, &ch).await?;
             dialogue
                 .update(LoginState::InProgress {
+                    session_id,
                     extractor_id,
                     session,
                     secret,
@@ -275,6 +282,8 @@ pub async fn on_text(
                 msg.chat.id,
                 &app,
                 &dialogue,
+                session_id,
+                &cancel,
                 &extractor_id,
                 global,
                 msg.chat.id.0,
@@ -287,7 +296,10 @@ pub async fn on_text(
         Err(e) => {
             bot.send_message(
                 msg.chat.id,
-                format!("{e}\n可重新发送 Cookie，或点「取消登录」/ 发送「取消」退出。"),
+                format!(
+                    "{}\n可重新发送 Cookie，或点「取消登录」/ 发送「取消」退出。",
+                    html::escape(&e.to_string())
+                ),
             )
             .await?;
         }
@@ -301,6 +313,7 @@ async fn poll_qr(
     chat: ChatId,
     app: Arc<App>,
     dialogue: LoginDialogue,
+    session_id: Uuid,
     extractor_id: String,
     mut session: AuthSession,
     global: bool,
@@ -326,7 +339,10 @@ async fn poll_qr(
         let Some(auth) = ext.auth() else {
             break;
         };
-        let progress = auth.advance(&mut session, AuthInput::Poll).await;
+        let progress = tokio::select! {
+            _ = cancel.cancelled() => return,
+            progress = auth.advance(&mut session, AuthInput::Poll) => progress,
+        };
         // A newer login or /cancel owns the dialogue now; drop this result.
         if cancel.is_cancelled() {
             return;
@@ -338,7 +354,7 @@ async fn poll_qr(
             Ok(AuthProgress::Pending | AuthProgress::Continue(AuthChallenge::ShowQr { .. })) => {}
             Ok(AuthProgress::Hint(text)) => {
                 if last_hint.as_ref() != Some(&text) {
-                    let _ = bot.send_message(chat, &text).await;
+                    let _ = bot.send_message(chat, html::escape(&text)).await;
                     last_hint = Some(text);
                 }
             }
@@ -351,6 +367,8 @@ async fn poll_qr(
                     chat,
                     &app,
                     &dialogue,
+                    session_id,
+                    &cancel,
                     &extractor_id,
                     global,
                     user_id,
@@ -360,7 +378,12 @@ async fn poll_qr(
                 .await
                 {
                     tracing::warn!(extractor = extractor_id, "failed to complete QR login");
-                    let _ = bot.send_message(chat, format!("保存登录态失败：{e}")).await;
+                    let _ = bot
+                        .send_message(
+                            chat,
+                            format!("保存登录态失败：{}", html::escape(&e.to_string())),
+                        )
+                        .await;
                 }
                 return;
             }
@@ -370,6 +393,7 @@ async fn poll_qr(
                     &bot,
                     chat,
                     &dialogue,
+                    session_id,
                     &cancel,
                     "二维码已过期，请重新 /login。",
                 )
@@ -386,13 +410,19 @@ async fn poll_qr(
                         "abandoning QR login after poll failures"
                     );
                     let text = format!("多次查询扫码状态失败，已退出登录：{e}");
-                    finish_with(&bot, chat, &dialogue, &cancel, &text).await;
+                    finish_with(&bot, chat, &dialogue, session_id, &cancel, &text).await;
                     return;
                 }
                 if errors == 1 {
                     tracing::warn!(extractor = extractor_id, "QR poll failed; will retry");
                     let _ = bot
-                        .send_message(chat, format!("查询扫码状态失败：{e}\n会继续重试。"))
+                        .send_message(
+                            chat,
+                            format!(
+                                "查询扫码状态失败：{}\n会继续重试。",
+                                html::escape(&e.to_string())
+                            ),
+                        )
                         .await;
                 }
             }
@@ -400,7 +430,31 @@ async fn poll_qr(
     }
     if !cancel.is_cancelled() {
         tracing::debug!(extractor = extractor_id, "QR login timed out");
-        finish_with(&bot, chat, &dialogue, &cancel, "扫码超时，请重新 /login。").await;
+        finish_with(
+            &bot,
+            chat,
+            &dialogue,
+            session_id,
+            &cancel,
+            "扫码超时，请重新 /login。",
+        )
+        .await;
+    }
+}
+
+async fn is_owner(dialogue: &LoginDialogue, session_id: Uuid) -> bool {
+    matches!(
+        dialogue.get().await.ok().flatten(),
+        Some(LoginState::InProgress { session_id: cur, .. }) if cur == session_id
+    )
+}
+
+async fn clear_if_owner(dialogue: &LoginDialogue, session_id: Uuid) -> bool {
+    if is_owner(dialogue, session_id).await {
+        dialogue.update(LoginState::Idle).await.ok();
+        true
+    } else {
+        false
     }
 }
 
@@ -409,12 +463,14 @@ async fn finish_with(
     bot: &TgBot,
     chat: ChatId,
     dialogue: &LoginDialogue,
+    session_id: Uuid,
     cancel: &CancellationToken,
     text: &str,
 ) {
-    cancel.cancel();
-    dialogue.update(LoginState::Idle).await.ok();
-    let _ = bot.send_message(chat, text).await;
+    if !cancel.is_cancelled() && clear_if_owner(dialogue, session_id).await {
+        cancel.cancel();
+        let _ = bot.send_message(chat, html::escape(text)).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,12 +479,17 @@ async fn finish_login(
     chat: ChatId,
     app: &App,
     dialogue: &LoginDialogue,
+    session_id: Uuid,
+    cancel: &CancellationToken,
     extractor_id: &str,
     global: bool,
     user_id: i64,
     cred: Credential,
     secret: bool,
 ) -> anyhow::Result<()> {
+    if cancel.is_cancelled() || !is_owner(dialogue, session_id).await {
+        return Ok(());
+    }
     let (scope, scope_id) = if global {
         (Scope::Global, 0)
     } else {
@@ -444,10 +505,8 @@ async fn finish_login(
             OffsetDateTime::now_utc(),
         )
         .await?;
-    if let Some(LoginState::InProgress { cancel, .. }) = dialogue.get().await.ok().flatten() {
-        cancel.cancel();
-    }
-    dialogue.update(LoginState::Idle).await.ok();
+    cancel.cancel();
+    clear_if_owner(dialogue, session_id).await;
     let extra = if secret {
         "含凭据的消息已删除。"
     } else {
@@ -463,8 +522,11 @@ async fn finish_login(
     } else {
         String::new()
     };
-    bot.send_message(chat, format!("已保存 {name} 登录态。{resumed}{extra}"))
-        .await?;
+    bot.send_message(
+        chat,
+        format!("已保存 {} 登录态。{resumed}{extra}", html::escape(&name)),
+    )
+    .await?;
     Ok(())
 }
 
@@ -481,7 +543,10 @@ async fn render_challenge(
         AuthChallenge::AskText { prompt, .. } => {
             bot.send_message(
                 chat,
-                format!("{prompt}\n\n发送「取消」或 /cancel 也可退出。"),
+                format!(
+                    "{}\n\n发送「取消」或 /cancel 也可退出。",
+                    html::escape(prompt)
+                ),
             )
             .reply_markup(kb)
             .await?;
@@ -493,9 +558,12 @@ async fn render_challenge(
                 .await?;
         }
         AuthChallenge::OpenUrl { url, hint } => {
-            bot.send_message(chat, format!("{hint}\n{url}"))
-                .reply_markup(kb)
-                .await?;
+            bot.send_message(
+                chat,
+                format!("{}\n{}", html::escape(hint), html::escape(url.as_str())),
+            )
+            .reply_markup(kb)
+            .await?;
         }
         AuthChallenge::Done => {
             bot.send_message(chat, "登录完成").await?;
@@ -528,5 +596,35 @@ mod tests {
         assert!(!is_abort_text("SID=abc"));
         assert!(!is_abort_text("/login youtube"));
         assert!(!is_abort_text(""));
+    }
+
+    #[tokio::test]
+    async fn clear_if_owner_protects_newer_login_session() {
+        let storage = InMemStorage::<LoginState>::new();
+        let dialogue = LoginDialogue::new(storage, ChatId(42));
+        let old_id = Uuid::new_v4();
+        let new_id = Uuid::new_v4();
+        let new_cancel = CancellationToken::new();
+        dialogue
+            .update(LoginState::InProgress {
+                session_id: new_id,
+                extractor_id: "bilibili".into(),
+                session: AuthSession::default(),
+                secret: false,
+                global: false,
+                cancel: new_cancel.clone(),
+            })
+            .await
+            .unwrap();
+
+        assert!(!clear_if_owner(&dialogue, old_id).await);
+        assert!(!new_cancel.is_cancelled());
+        assert!(is_owner(&dialogue, new_id).await);
+
+        assert!(clear_if_owner(&dialogue, new_id).await);
+        assert!(matches!(
+            dialogue.get().await.unwrap(),
+            Some(LoginState::Idle)
+        ));
     }
 }

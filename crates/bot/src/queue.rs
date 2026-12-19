@@ -5,6 +5,7 @@ use teloxide::prelude::*;
 use teloxide::sugar::request::RequestReplyExt;
 use teloxide::types::{ChatId, MessageId};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use url::Url;
 use uuid::Uuid;
@@ -102,20 +103,30 @@ impl JobQueue {
     }
 }
 
-/// Re-queue jobs left unfinished by a previous process. Jobs that were already
-/// uploading may have been partially delivered, so they are failed instead of
-/// re-run to avoid duplicate messages.
-pub async fn recover_unfinished(app: &App) {
+/// Snapshot of unfinished jobs taken at startup before live producers start.
+pub struct RecoveryPlan {
+    to_resume: Vec<QueuedJob>,
+    abandoned_uploads: Vec<(i64, i32)>,
+}
+
+/// Snapshot unfinished jobs left by a previous process and synchronously fail
+/// jobs that were already uploading so they cannot race with new producers.
+pub async fn prepare_recovery(app: &App) -> RecoveryPlan {
     let jobs = match app.store.unfinished().await {
         Ok(jobs) => jobs,
         Err(_) => {
             error!("failed to load unfinished jobs");
-            return;
+            return RecoveryPlan {
+                to_resume: Vec::new(),
+                abandoned_uploads: Vec::new(),
+            };
         }
     };
     if !jobs.is_empty() {
         info!(jobs = jobs.len(), "recovering unfinished jobs");
     }
+    let mut to_resume = Vec::new();
+    let mut abandoned_uploads = Vec::new();
     for job in jobs {
         if job.state == JobState::Uploading {
             warn!(job_id = %job.id, "abandoning job interrupted during upload");
@@ -128,18 +139,38 @@ pub async fn recover_unfinished(app: &App) {
                 )
                 .await;
             if job.message_id != 0 {
-                let _ = app
-                    .bot
-                    .send_message(
-                        ChatId(job.chat_id),
-                        "bot 重启时任务正在上传，已中止以免重复发送。",
-                    )
-                    .reply_to(MessageId(job.message_id))
-                    .await;
+                abandoned_uploads.push((job.chat_id, job.message_id));
             }
             continue;
         }
-        app.jobs.resume(job.into()).await;
+        to_resume.push(job.into());
+    }
+    RecoveryPlan {
+        to_resume,
+        abandoned_uploads,
+    }
+}
+
+/// Notify abandoned uploads and re-enqueue remaining unfinished jobs.
+pub async fn run_recovery(app: &App, plan: RecoveryPlan, cancel: CancellationToken) {
+    for (chat_id, message_id) in plan.abandoned_uploads {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = app
+            .bot
+            .send_message(
+                ChatId(chat_id),
+                "bot 重启时任务正在上传，已中止以免重复发送。",
+            )
+            .reply_to(MessageId(message_id))
+            .await;
+    }
+    for job in plan.to_resume {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = app.jobs.resume(job) => {}
+        }
     }
 }
 

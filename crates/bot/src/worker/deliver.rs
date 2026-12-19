@@ -92,7 +92,9 @@ pub(super) async fn finish_delivery(
         skipped,
     });
     if let Some(text) = summary {
-        target.send_html(&html::escape(&text)).await?;
+        for chunk in crate::caption::chunk_escaped(&text, crate::caption::TEXT_LIMIT) {
+            target.send_html(&chunk).await?;
+        }
     }
     Ok(())
 }
@@ -168,6 +170,12 @@ impl Outgoing {
     }
 }
 
+/// Delivery error that tracks whether any Telegram message was already sent.
+pub(super) struct DeliverError {
+    pub(super) source: anyhow::Error,
+    pub(super) sent_any: bool,
+}
+
 /// Send all items in album/single groups. Returns the group count and every
 /// sent message with the position of the item it carries.
 pub(super) async fn deliver(
@@ -176,7 +184,7 @@ pub(super) async fn deliver(
     post: Post<'_>,
     items: &[Outgoing],
     spoiler: bool,
-) -> anyhow::Result<(usize, Vec<(usize, Message)>)> {
+) -> Result<(usize, Vec<(usize, Message)>), DeliverError> {
     let total = items.len();
     let kinds: Vec<MediaKind> = items.iter().map(|i| i.kind).collect();
     let plans = album::plan_groups_with_max(&kinds, app.pipeline.album_max);
@@ -211,7 +219,11 @@ pub(super) async fn deliver(
                     markup.as_ref(),
                     title,
                 )
-                .await?;
+                .await
+                .map_err(|source| DeliverError {
+                    source,
+                    sent_any: !sent.is_empty(),
+                })?;
                 sent.push((i, msg));
             }
             SendPlan::Album(idxs) => {
@@ -225,7 +237,10 @@ pub(super) async fn deliver(
                 if let Some(rp) = &target.reply {
                     req = req.reply_parameters(rp.clone());
                 }
-                let msgs = req.await?;
+                let msgs = req.await.map_err(|source| DeliverError {
+                    source: source.into(),
+                    sent_any: !sent.is_empty(),
+                })?;
                 sent.extend(idxs.into_iter().zip(msgs));
             }
         }
@@ -376,22 +391,17 @@ fn to_u16(n: u32) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
 }
 
-pub(super) fn cache_entry(
-    source_key: &str,
-    idx: usize,
-    kind: MediaKind,
-    msg: &Message,
-) -> Option<MediaCacheEntry> {
-    let file = if let Some(photo) = msg.photo().and_then(|p| p.last()) {
-        &photo.file
+pub(super) fn cache_entry(source_key: &str, idx: usize, msg: &Message) -> Option<MediaCacheEntry> {
+    let (file, kind) = if let Some(photo) = msg.photo().and_then(|p| p.last()) {
+        (&photo.file, MediaKind::Photo)
     } else if let Some(v) = msg.video() {
-        &v.file
+        (&v.file, MediaKind::Video)
     } else if let Some(a) = msg.animation() {
-        &a.file
+        (&a.file, MediaKind::Animation)
     } else if let Some(a) = msg.audio() {
-        &a.file
+        (&a.file, MediaKind::Audio)
     } else {
-        &msg.document()?.file
+        (&msg.document()?.file, MediaKind::Document)
     };
     Some(MediaCacheEntry {
         source_key: source_key.to_string(),

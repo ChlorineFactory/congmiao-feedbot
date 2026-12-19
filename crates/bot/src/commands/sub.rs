@@ -11,6 +11,8 @@ use feedbot_core::{Subscription, load_saved_options, split_option_tokens};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+const MAX_SUBS_PER_CHAT: usize = 50;
+
 pub fn usage_sub(registry: &ExtractorRegistry) -> String {
     ui::compose(
         "订阅",
@@ -48,7 +50,11 @@ pub(super) async fn subscribe(
     rest: String,
 ) -> anyhow::Result<()> {
     let (tokens, leftover) = split_option_tokens(&rest);
-    let Some(url) = leftover.iter().find_map(|t| url::Url::parse(t).ok()) else {
+    let Some(url) = leftover
+        .iter()
+        .find_map(|t| url::Url::parse(t).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+    else {
         ui::send_page(bot, msg.chat.id, usage_sub(&app.registry), None).await?;
         return Ok(());
     };
@@ -108,12 +114,47 @@ pub(super) async fn subscribe(
         .await?;
         return Ok(());
     }
+    let canonical = app.registry.canonicalize(&url).to_string();
+    let existing = app.store.list_for_chat(msg.chat.id.0).await?;
+    if let Some(dup) = existing.iter().find(|s| s.source_ref == canonical) {
+        ui::send_page(
+            bot,
+            msg.chat.id,
+            ui::compose(
+                "已存在相同订阅",
+                Some("该来源已经在本会话的订阅列表中。"),
+                &[ui::section(
+                    "订阅 id",
+                    &ui::placeholder(&dup.id.to_string()),
+                )],
+            ),
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+    if existing.len() >= MAX_SUBS_PER_CHAT {
+        ui::send_page(
+            bot,
+            msg.chat.id,
+            ui::compose(
+                "订阅数量已达上限",
+                Some(&format!(
+                    "每个会话最多 {MAX_SUBS_PER_CHAT} 个订阅，请先用 /unsub 删除不需要的订阅。"
+                )),
+                &[],
+            ),
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
     let sub = Subscription {
         id: Uuid::new_v4(),
         chat_id: msg.chat.id.0,
         user_id: uid,
         extractor_id: ext.id().into(),
-        source_ref: app.registry.canonicalize(&url).to_string(),
+        source_ref: canonical,
         raw_args: tokens.join(" "),
         cursor: None,
         interval_secs: i64::try_from(app.sub_interval.as_secs()).unwrap_or(i64::MAX),
@@ -179,23 +220,31 @@ pub(super) async fn unsubscribe(
 ) -> anyhow::Result<()> {
     let trimmed = rest.trim();
     let Ok(id) = Uuid::parse_str(trimmed) else {
-        let mut sections = vec![ui::section(
-            "用法",
-            &format!("/unsub {}", ui::placeholder("<订阅id>")),
-        )];
+        let usage = ui::section("用法", &format!("/unsub {}", ui::placeholder("<订阅id>")));
         let list = app.store.list_for_chat(msg.chat.id.0).await?;
         if list.is_empty() {
-            sections.push(ui::section("下一步", "/sub 加链接"));
+            ui::send_page(
+                bot,
+                msg.chat.id,
+                ui::compose(
+                    "取消订阅",
+                    Some("订阅 id 可在 /subs 查看。"),
+                    &[usage, ui::section("下一步", "/sub 加链接")],
+                ),
+                None,
+            )
+            .await?;
         } else {
-            sections.push(ui::section("本会话订阅", &format_sub_list(&list)));
+            for page in format_sub_pages(
+                "取消订阅",
+                Some("订阅 id 可在 /subs 查看。"),
+                &[usage],
+                &list,
+                &[],
+            ) {
+                ui::send_page(bot, msg.chat.id, page, None).await?;
+            }
         }
-        ui::send_page(
-            bot,
-            msg.chat.id,
-            ui::compose("取消订阅", Some("订阅 id 可在 /subs 查看。"), &sections),
-            None,
-        )
-        .await?;
         return Ok(());
     };
     let uid = user_id(msg);
@@ -243,42 +292,116 @@ pub(super) async fn list_subs(
         .await?;
         return Ok(());
     }
-    ui::send_page(
-        bot,
-        msg.chat.id,
-        ui::compose(
-            "订阅",
-            None,
-            &[
-                ui::section("本会话", &format_sub_list(&list)),
-                ui::section("取消", &format!("/unsub {}", ui::placeholder("<订阅id>"))),
-            ],
-        ),
+    for page in format_sub_pages(
+        "订阅",
         None,
-    )
-    .await?;
+        &[],
+        &list,
+        &[ui::section(
+            "取消",
+            &format!("/unsub {}", ui::placeholder("<订阅id>")),
+        )],
+    ) {
+        ui::send_page(bot, msg.chat.id, page, None).await?;
+    }
     Ok(())
 }
 
-fn format_sub_list(list: &[Subscription]) -> String {
-    ui::join_blocks(
-        &list
-            .iter()
-            .map(|s| {
-                let status = if !s.enabled {
-                    "  （已停用）".to_string()
-                } else if s.needs_login {
-                    format!("  （需重新登录：/login {}）", html::escape(&s.extractor_id))
-                } else {
-                    String::new()
-                };
-                format!(
-                    "<code>{}</code>  {}{status}\n{}",
-                    s.id,
-                    html::escape(&s.extractor_id),
-                    html::escape(&s.source_ref)
-                )
-            })
-            .collect::<Vec<_>>(),
+fn format_sub_entry(s: &Subscription) -> String {
+    let status = if !s.enabled {
+        "  （已停用）".to_string()
+    } else if s.needs_login {
+        format!("  （需重新登录：/login {}）", html::escape(&s.extractor_id))
+    } else {
+        String::new()
+    };
+    format!(
+        "<code>{}</code>  {}{status}\n{}",
+        s.id,
+        html::escape(&s.extractor_id),
+        html::escape(&s.source_ref)
     )
+}
+
+fn format_sub_pages(
+    heading: &str,
+    lead: Option<&str>,
+    prefix_sections: &[String],
+    list: &[Subscription],
+    suffix_sections: &[String],
+) -> Vec<String> {
+    let items: Vec<String> = list.iter().map(format_sub_entry).collect();
+    let mut pages = Vec::new();
+    let mut start = 0;
+    while start < items.len() {
+        let mut end = start + 1;
+        while end < items.len() {
+            let candidate_body = ui::join_blocks(&items[start..=end]);
+            let mut sections = Vec::new();
+            if pages.is_empty() {
+                sections.extend_from_slice(prefix_sections);
+            }
+            sections.push(ui::section("本会话订阅", &candidate_body));
+            if end + 1 == items.len() {
+                sections.extend_from_slice(suffix_sections);
+            }
+            let page = ui::compose(
+                heading,
+                if pages.is_empty() { lead } else { None },
+                &sections,
+            );
+            if crate::caption::utf16_len(&page) <= crate::caption::TEXT_LIMIT {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let body = ui::join_blocks(&items[start..end]);
+        let mut sections = Vec::new();
+        if pages.is_empty() {
+            sections.extend_from_slice(prefix_sections);
+        }
+        sections.push(ui::section("本会话订阅", &body));
+        if end == items.len() {
+            sections.extend_from_slice(suffix_sections);
+        }
+        pages.push(ui::compose(
+            heading,
+            if pages.is_empty() { lead } else { None },
+            &sections,
+        ));
+        start = end;
+    }
+    pages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_pages_split_under_telegram_limit() {
+        let long_url = format!("https://example.com/{}", "a".repeat(200));
+        let subs: Vec<Subscription> = (0..30)
+            .map(|_| Subscription {
+                id: Uuid::new_v4(),
+                chat_id: 1,
+                user_id: 1,
+                extractor_id: "pixiv".into(),
+                source_ref: long_url.clone(),
+                raw_args: String::new(),
+                cursor: None,
+                interval_secs: 3600,
+                enabled: true,
+                next_due_at: OffsetDateTime::now_utc(),
+                fail_count: 0,
+                needs_login: false,
+            })
+            .collect();
+        let pages = format_sub_pages("订阅", None, &[], &subs, &[ui::section("取消", "/unsub")]);
+        assert!(pages.len() >= 2);
+        for page in pages {
+            assert!(crate::caption::utf16_len(&page) <= crate::caption::TEXT_LIMIT);
+        }
+    }
 }

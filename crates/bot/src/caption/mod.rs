@@ -105,6 +105,7 @@ fn push_line(spans: Vec<Span>, caption: &mut String, leftover: &mut String, budg
                     caption.push_str(&html::escape(&s));
                     *budget -= n;
                 } else {
+                    *budget = 0;
                     push_leftover(leftover, &s);
                     dump_spans(leftover, spans);
                     return;
@@ -112,6 +113,7 @@ fn push_line(spans: Vec<Span>, caption: &mut String, leftover: &mut String, budg
             }
             Span::Plain(s) => {
                 if !push_visible(caption, leftover, budget, &s, html::escape) {
+                    *budget = 0;
                     dump_spans(leftover, spans);
                     return;
                 }
@@ -120,6 +122,7 @@ fn push_line(spans: Vec<Span>, caption: &mut String, leftover: &mut String, budg
                 if !push_visible(caption, leftover, budget, &text, |cut| {
                     html::link(&href, cut)
                 }) {
+                    *budget = 0;
                     dump_spans(leftover, spans);
                     return;
                 }
@@ -147,20 +150,29 @@ fn push_expandable(
     if *budget == 0 {
         if caption.ends_with('\n') {
             caption.pop();
-            *budget += 1;
         }
-        if *budget == 0 {
-            if clip {
-                push_leftover(leftover, CLIP_NOTICE);
-            } else {
-                push_leftover(leftover, text);
-            }
-            return;
+        if clip {
+            push_leftover(leftover, CLIP_NOTICE);
+        } else {
+            push_leftover(leftover, text);
         }
+        return;
     }
     let notice_n = utf16_len(CLIP_NOTICE);
     let overflow = utf16_len(text) > *budget;
-    let fold_budget = if clip && overflow && *budget > 1 + notice_n {
+    if clip && overflow && *budget <= 1 + notice_n {
+        if notice_n <= *budget {
+            caption.push_str(&html::escape(CLIP_NOTICE));
+        } else {
+            if caption.ends_with('\n') {
+                caption.pop();
+            }
+            push_leftover(leftover, CLIP_NOTICE);
+        }
+        *budget = 0;
+        return;
+    }
+    let fold_budget = if clip && overflow {
         *budget - 1 - notice_n
     } else {
         *budget
@@ -190,6 +202,8 @@ fn push_expandable(
         if try_newline(caption, budget) && notice_n <= *budget {
             caption.push_str(&html::escape(CLIP_NOTICE));
             *budget -= notice_n;
+        } else {
+            push_leftover(leftover, CLIP_NOTICE);
         }
         return;
     }
@@ -259,7 +273,7 @@ pub fn take_utf16(s: &str, max: usize) -> (&str, &str) {
     (s, "")
 }
 
-fn chunk_escaped(text: &str, limit: usize) -> Vec<String> {
+pub(crate) fn chunk_escaped(text: &str, limit: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -316,5 +330,44 @@ mod render_tests {
         assert!(rendered.caption.contains("<blockquote expandable>"));
         assert!(rendered.caption.contains("简介过长"));
         assert!(rendered.extras.is_empty());
+    }
+
+    #[test]
+    fn expandable_after_one_unit_left_does_not_glue_to_previous_line() {
+        let rendered = render_blocks(
+            vec![
+                Block::Line(vec![Span::plain("123456789")]),
+                Block::Expandable("abc".into()),
+            ],
+            10,
+        );
+        assert_eq!(rendered.caption, "123456789");
+        assert_eq!(rendered.extras, ["abc"]);
+    }
+
+    #[test]
+    fn expandable_clip_with_tight_budget_keeps_notice() {
+        let rendered = render_blocks(
+            vec![
+                Block::Line(vec![Span::plain("123456")]),
+                Block::ExpandableClip("abcdef".into()),
+            ],
+            10,
+        );
+        assert_eq!(rendered.caption, "123456");
+        assert_eq!(rendered.extras, [CLIP_NOTICE]);
+    }
+
+    #[test]
+    fn line_atom_overflow_preserves_block_order() {
+        let rendered = render_blocks(
+            vec![
+                Block::Line(vec![Span::plain("12345"), Span::atom(" 2/12")]),
+                Block::Expandable("tail".into()),
+            ],
+            9,
+        );
+        assert_eq!(rendered.caption, "12345");
+        assert_eq!(rendered.extras, [" 2/12\ntail"]);
     }
 }

@@ -93,13 +93,13 @@ pub(super) async fn set_opts(
         return Ok(());
     };
     let uid = user.id.0 as i64;
+    let private = is_private(msg);
     if tokens.is_empty() {
-        let (text, kb) = set_view_page(app, ext.id(), uid, msg.chat.id.0).await?;
+        let (text, kb) = set_view_page(app, ext.id(), uid, msg.chat.id.0, private).await?;
         ui::send_page(bot, msg.chat.id, text, kb).await?;
         return Ok(());
     }
     // In groups `/set` edits the chat-wide default, which needs chat admin rights.
-    let private = is_private(msg);
     if !app.can_manage_chat(msg.chat.id, uid, private).await {
         ui::send_page(bot, msg.chat.id, admin_only("修改本群默认参数"), None).await?;
         return Ok(());
@@ -174,11 +174,18 @@ pub(crate) async fn set_view_page(
     name: &str,
     user_id: i64,
     chat_id: i64,
+    private: bool,
 ) -> anyhow::Result<(String, Option<InlineKeyboardMarkup>)> {
     let Some(ext) = app.registry.resolve_name(name) else {
         return Ok((unknown_platform(name, &app.registry), None));
     };
-    let saved = load_saved_options(app.store.as_ref(), ext.id(), user_id, chat_id).await?;
+    let saved = if private {
+        load_saved_options(app.store.as_ref(), ext.id(), user_id, chat_id).await?
+    } else {
+        app.store
+            .get_platform(Scope::Chat, chat_id, ext.id())
+            .await?
+    };
     let current = merge_layers(ext.options(), &saved, &[])?;
     Ok((
         format_set_view(ext.as_ref(), &current),

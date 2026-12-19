@@ -111,6 +111,21 @@ pub async fn handle(
         }
         Command::Login(args) => {
             let (name, global) = login::parse_target(&args);
+            if name.trim().is_empty() {
+                if !is_private(&msg) {
+                    ui::send_page(&bot, msg.chat.id, "请私聊使用 /login", None).await?;
+                } else {
+                    let plats = ui::named_platforms(app.registry.all(), true);
+                    ui::send_page(
+                        &bot,
+                        msg.chat.id,
+                        usage_login(&app.registry),
+                        ui::platform_keyboard(UiCallback::Login, &plats),
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
             login::begin(&bot, &msg, app, dialogue, name, global).await?;
         }
         Command::Logout(_) if !is_private(&msg) => {
@@ -121,6 +136,10 @@ pub async fn handle(
         }
         Command::Logout(args) => {
             let (name, global) = login::parse_target(&args);
+            if name.trim().is_empty() {
+                logout_usage(&bot, &msg, &app).await?;
+                return Ok(());
+            }
             let target = if global {
                 if !app.is_admin(user_id(&msg)) {
                     ui::send_page(&bot, msg.chat.id, "只有管理员能注销全局凭据", None).await?;
@@ -139,8 +158,11 @@ pub async fn handle(
         Command::Unsub(rest) => unsubscribe(&bot, &msg, &app, rest).await?,
         Command::Subs => list_subs(&bot, &msg, &app).await?,
         Command::Cancel => {
+            let Some(user) = msg.from.as_ref() else {
+                return Ok(());
+            };
             // Running jobs notice the cancelled state at their next step.
-            let n = app.store.cancel_for_user(user_id(&msg)).await?;
+            let n = app.store.cancel_for_user(user.id.0 as i64).await?;
             ui::send_page(
                 &bot,
                 msg.chat.id,

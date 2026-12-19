@@ -69,6 +69,9 @@ pub async fn dispatch(
                 options = options.secret_token(secret_token);
             }
             let address = options.address;
+            let tcp = tokio::net::TcpListener::bind(address)
+                .await
+                .map_err(|e| teloxide::RequestError::Io(std::sync::Arc::new(e)))?;
             tracing::info!(%address, drop_pending, "registering Telegram webhook");
             let (listener, stop_flag, router) =
                 webhooks::axum_to_router(bot.clone(), options).await?;
@@ -76,17 +79,12 @@ pub async fn dispatch(
                 .route("/healthz", get(|| async { "ok" }))
                 .merge(router);
             tokio::spawn(async move {
-                match tokio::net::TcpListener::bind(address).await {
-                    Ok(tcp) => {
-                        tracing::info!(%address, "Telegram webhook listener ready");
-                        if let Err(e) = axum::serve(tcp, router)
-                            .with_graceful_shutdown(stop_flag)
-                            .await
-                        {
-                            tracing::error!(error = %e, "webhook server error");
-                        }
-                    }
-                    Err(e) => tracing::error!(error = %e, "failed to bind webhook addr"),
+                tracing::info!(%address, "Telegram webhook listener ready");
+                if let Err(e) = axum::serve(tcp, router)
+                    .with_graceful_shutdown(stop_flag)
+                    .await
+                {
+                    tracing::error!(error = %e, "webhook server error");
                 }
             });
             dispatcher

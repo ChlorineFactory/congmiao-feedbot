@@ -7,6 +7,7 @@ use feedbot_core::Scope;
 use feedbot_extractors::ExtractorRegistry;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use teloxide::dispatching::dialogue::InMemStorage;
 use teloxide::dispatching::{UpdateHandler, dialogue};
 use teloxide::payloads::{AnswerCallbackQuerySetters, SetMessageReactionSetters};
@@ -66,7 +67,8 @@ async fn handle_callback(
             let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
         }
         UiCallback::Set(id) => {
-            let (text, kb) = commands::set_view_page(&app, &id, user_id, msg.chat.id.0).await?;
+            let (text, kb) =
+                commands::set_view_page(&app, &id, user_id, msg.chat.id.0, private).await?;
             let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
             bot.answer_callback_query(q.id).await.ok();
         }
@@ -135,24 +137,36 @@ pub async fn handle_url_message(bot: TgBot, msg: Message, app: Arc<App>) -> anyh
         }
         return Ok(());
     }
+    static PRUNE_TICKS: AtomicUsize = AtomicUsize::new(0);
+    if PRUNE_TICKS
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(256)
+    {
+        app.access.user_limiter.retain_recent();
+        app.access.user_limiter.shrink_to_fit();
+    }
     let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
-    let _ = bot
-        .set_message_reaction(msg.chat.id, msg.id)
-        .reaction([ReactionType::Emoji {
-            emoji: "👀".into()
-        }])
-        .await;
-    let _ = bot.send_chat_action(msg.chat.id, ChatAction::Typing).await;
+    let limiter_key = msg
+        .from
+        .as_ref()
+        .map(|u| u.id.0)
+        .unwrap_or(msg.chat.id.0 as u64);
+    let mut reacted = false;
     let mut notice = None;
     for url in urls {
-        if app
-            .access
-            .user_limiter
-            .check_key(&(user_id as u64))
-            .is_err()
-        {
+        if app.access.user_limiter.check_key(&limiter_key).is_err() {
             notice = Some("发送太快了，部分链接已忽略，请稍后再试。");
             break;
+        }
+        if !reacted {
+            reacted = true;
+            let _ = bot
+                .set_message_reaction(msg.chat.id, msg.id)
+                .reaction([ReactionType::Emoji {
+                    emoji: "👀".into()
+                }])
+                .await;
+            let _ = bot.send_chat_action(msg.chat.id, ChatAction::Typing).await;
         }
         let job = QueuedJob::new(msg.chat.id.0, user_id, msg.id.0, url, raw_args.clone());
         if let Err(e) = app.jobs.submit(job).await {
@@ -192,10 +206,12 @@ fn extract_urls(msg: &Message) -> Vec<FoundUrl> {
                         }
                     }
                 }
-                MessageEntityKind::TextLink { url } => out.push(FoundUrl {
-                    url: url.clone(),
-                    raw: None,
-                }),
+                MessageEntityKind::TextLink { url } if matches!(url.scheme(), "http" | "https") => {
+                    out.push(FoundUrl {
+                        url: url.clone(),
+                        raw: None,
+                    });
+                }
                 _ => {}
             }
         }
