@@ -119,6 +119,12 @@ pub trait MediaProcessor: Send + Sync {
         output: &Path,
         spec: &TranscodeSpec,
     ) -> Result<(), MediaError>;
+    async fn transcode_audio(
+        &self,
+        input: &Path,
+        output: &Path,
+        max_bytes: u64,
+    ) -> Result<(), MediaError>;
     async fn ugoira_to_mp4(
         &self,
         zip: &Path,

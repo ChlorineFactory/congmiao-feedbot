@@ -96,6 +96,15 @@ impl MediaProcessor for FakePhotoProcessor {
         unreachable!()
     }
 
+    async fn transcode_audio(
+        &self,
+        _input: &Path,
+        _output: &Path,
+        _max_bytes: u64,
+    ) -> Result<(), MediaError> {
+        unreachable!()
+    }
+
     async fn ugoira_to_mp4(
         &self,
         _zip: &Path,
@@ -209,4 +218,14 @@ async fn encoding_error_preserves_original_for_document_fallback() {
         tokio::fs::read(dir.path().join("original")).await.unwrap(),
         vec![0; 150]
     );
+}
+
+#[test]
+fn replace_extension_preserves_stem_or_falls_back() {
+    assert_eq!(
+        replace_extension(Some("Song Title.flac"), "m4a", "audio.m4a"),
+        "Song Title.m4a"
+    );
+    assert_eq!(replace_extension(None, "m4a", "audio.m4a"), "audio.m4a");
+    assert_eq!(replace_extension(Some(""), "m4a", "audio.m4a"), "audio.m4a");
 }

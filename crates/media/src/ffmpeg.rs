@@ -448,7 +448,14 @@ impl MediaProcessor for FfmpegCli {
         } else {
             None
         };
-        let video_bitrate = compute_transcode_video_bitrate(spec, duration);
+        let (video_kbps, audio_kbps) = compute_transcode_bitrates(spec, duration);
+        let video_bitrate = format!("{video_kbps}k");
+        let maxrate = format!(
+            "{}k",
+            (video_kbps.saturating_mul(115) / 100).max(video_kbps)
+        );
+        let bufsize = format!("{}k", video_kbps.saturating_mul(2).max(video_kbps));
+        let audio_bitrate = format!("{audio_kbps}k");
         let inp = input.to_string_lossy();
         let out = output.to_string_lossy();
         let vf = format!("scale=-2:'min({},ih)'", spec.max_height);
@@ -468,12 +475,54 @@ impl MediaProcessor for FfmpegCli {
                 "yuv420p",
                 "-b:v",
                 &video_bitrate,
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
                 "-c:a",
                 "aac",
                 "-b:a",
-                spec.audio_bitrate,
+                &audio_bitrate,
                 "-vf",
                 &vf,
+                "-movflags",
+                "+faststart",
+                "-y",
+                out.as_ref(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn transcode_audio(
+        &self,
+        input: &Path,
+        output: &Path,
+        max_bytes: u64,
+    ) -> Result<(), MediaError> {
+        let duration = if max_bytes > 0 {
+            self.probe(input).await.ok().and_then(|i| i.duration)
+        } else {
+            None
+        };
+        let audio_kbps = compute_transcode_audio_bitrate(max_bytes, duration);
+        let audio_bitrate = format!("{audio_kbps}k");
+        let inp = input.to_string_lossy();
+        let out = output.to_string_lossy();
+        self.run(
+            &self.ffmpeg,
+            &[
+                "-v",
+                "error",
+                "-nostats",
+                "-i",
+                inp.as_ref(),
+                "-vn",
+                "-c:a",
+                "aac",
+                "-b:a",
+                &audio_bitrate,
                 "-movflags",
                 "+faststart",
                 "-y",
@@ -586,29 +635,57 @@ fn parse_bitrate_bps(spec: &str) -> Option<u64> {
     }
 }
 
-pub(crate) fn compute_transcode_video_bitrate(
+pub(crate) fn compute_transcode_bitrates(
     spec: &TranscodeSpec,
     duration: Option<Duration>,
-) -> String {
+) -> (u64, u64) {
+    let default_video_bps = parse_bitrate_bps(spec.video_bitrate).unwrap_or(2_500_000);
+    let default_audio_bps = parse_bitrate_bps(spec.audio_bitrate).unwrap_or(128_000);
     if spec.max_bytes == 0 {
-        return spec.video_bitrate.to_string();
+        return (
+            (default_video_bps / 1_000).max(1),
+            (default_audio_bps / 1_000).max(1),
+        );
     }
     let Some(secs) = duration
         .map(|d| d.as_secs_f64())
         .filter(|s| s.is_finite() && *s >= 1.0)
     else {
-        return spec.video_bitrate.to_string();
+        return (
+            (default_video_bps / 1_000).max(1),
+            (default_audio_bps / 1_000).max(1),
+        );
     };
-    let default_video_bps = parse_bitrate_bps(spec.video_bitrate).unwrap_or(2_500_000);
-    let audio_bps = parse_bitrate_bps(spec.audio_bitrate).unwrap_or(128_000);
     // Reserve 10% headroom for container muxing overhead and VBR peaks.
     let target_bits = (spec.max_bytes as f64) * 8.0 * 0.90;
     let total_bps = (target_bits / secs).floor() as u64;
-    let min_video_bps = 250_000.min(default_video_bps);
+    let audio_bps = if total_bps < 250_000 {
+        default_audio_bps.min(48_000)
+    } else if total_bps < 400_000 {
+        default_audio_bps.min(64_000)
+    } else {
+        default_audio_bps
+    };
+    let min_video_bps = 120_000.min(default_video_bps);
     let video_bps = total_bps
         .saturating_sub(audio_bps)
         .clamp(min_video_bps, default_video_bps);
-    format!("{}k", (video_bps / 1_000).max(1))
+    ((video_bps / 1_000).max(1), (audio_bps / 1_000).max(1))
+}
+
+pub(crate) fn compute_transcode_audio_bitrate(max_bytes: u64, duration: Option<Duration>) -> u64 {
+    if max_bytes == 0 {
+        return 128;
+    }
+    let Some(secs) = duration
+        .map(|d| d.as_secs_f64())
+        .filter(|s| s.is_finite() && *s >= 1.0)
+    else {
+        return 128;
+    };
+    let target_bits = (max_bytes as f64) * 8.0 * 0.90;
+    let bps = (target_bits / secs).floor() as u64;
+    (bps / 1_000).clamp(32, 256)
 }
 
 #[cfg(test)]
@@ -789,16 +866,39 @@ mod tests {
             video_bitrate: "2500k",
             audio_bitrate: "128k",
         };
-        assert_eq!(compute_transcode_video_bitrate(&spec, None), "2500k");
+        assert_eq!(compute_transcode_bitrates(&spec, None), (2500, 128));
         assert_eq!(
-            compute_transcode_video_bitrate(&spec, Some(Duration::from_secs(10))),
-            "2500k"
+            compute_transcode_bitrates(&spec, Some(Duration::from_secs(10))),
+            (2500, 128)
         );
         // 600s -> 50 MiB * 8 * 0.9 / 600 = 629_145 bps - 128_000 = 501_145 bps -> 501k
-        let long = compute_transcode_video_bitrate(&spec, Some(Duration::from_secs(600)));
-        assert_eq!(long, "501k");
-        // Extremely long video hits 250k floor.
-        let extreme = compute_transcode_video_bitrate(&spec, Some(Duration::from_secs(10_000)));
-        assert_eq!(extreme, "250k");
+        assert_eq!(
+            compute_transcode_bitrates(&spec, Some(Duration::from_secs(600))),
+            (501, 128)
+        );
+        // 1200s -> 314_572 bps (<400k -> audio drops to 64k) -> 250k video
+        assert_eq!(
+            compute_transcode_bitrates(&spec, Some(Duration::from_secs(1200))),
+            (250, 64)
+        );
+        // Extremely long video hits 120k video / 48k audio floor.
+        assert_eq!(
+            compute_transcode_bitrates(&spec, Some(Duration::from_secs(10_000))),
+            (120, 48)
+        );
+        // Audio-only bitrate scales cleanly within [32k, 256k].
+        assert_eq!(compute_transcode_audio_bitrate(50 * 1024 * 1024, None), 128);
+        assert_eq!(
+            compute_transcode_audio_bitrate(50 * 1024 * 1024, Some(Duration::from_secs(300))),
+            256
+        );
+        assert_eq!(
+            compute_transcode_audio_bitrate(50 * 1024 * 1024, Some(Duration::from_secs(3600))),
+            104
+        );
+        assert_eq!(
+            compute_transcode_audio_bitrate(50 * 1024 * 1024, Some(Duration::from_secs(30_000))),
+            32
+        );
     }
 }

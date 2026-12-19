@@ -283,6 +283,31 @@ async fn prepare_one(
         size = file_size(&path).await.unwrap_or(size);
     }
 
+    if kind == MediaKind::Audio && size > max_upload_bytes {
+        debug!(
+            item_index,
+            bytes = size,
+            limit_bytes = max_upload_bytes,
+            "transcoding audio to fit upload limit"
+        );
+        let tc = dir.join(format!("{idx}_tc.m4a"));
+        let target_bytes = max_upload_bytes.saturating_sub(512 * 1024).max(1);
+        if let Err(e) = media.transcode_audio(&path, &tc, target_bytes).await {
+            warn!(
+                item_index,
+                cause = media_failure_kind(&e),
+                "skipping audio after transcode failure"
+            );
+            return Ok(PrepareOutcome::Skip(format!(
+                "第 {} 项音频转码失败：{e}",
+                idx + 1
+            )));
+        }
+        path = tc;
+        filename = Some(replace_extension(filename.as_deref(), "m4a", "audio.m4a"));
+        size = file_size(&path).await.unwrap_or(size);
+    }
+
     if size > max_upload_bytes {
         warn!(
             item_index,
@@ -422,6 +447,17 @@ fn safe_name(name: Option<&str>, idx: usize) -> String {
         .filter(|s| !s.is_empty())
         .map(|s| format!("{idx}_{s}"))
         .unwrap_or_else(|| format!("item_{idx}"))
+}
+
+fn replace_extension(name: Option<&str>, ext: &str, fallback: &str) -> String {
+    let Some(stem) = name
+        .and_then(|n| Path::new(n).file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return fallback.into();
+    };
+    format!("{stem}.{ext}")
 }
 
 #[cfg(test)]
