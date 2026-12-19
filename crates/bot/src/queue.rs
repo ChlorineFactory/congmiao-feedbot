@@ -76,6 +76,14 @@ impl JobQueue {
         (Self { tx, store }, rx)
     }
 
+    pub fn capacity(&self) -> usize {
+        self.tx.max_capacity()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.tx.max_capacity().saturating_sub(self.tx.capacity())
+    }
+
     /// Persist and enqueue a new job. Fails without blocking when the queue is full.
     pub async fn submit(&self, job: QueuedJob) -> Result<Uuid, StoreError> {
         let id = job.id;

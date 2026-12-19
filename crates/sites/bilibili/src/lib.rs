@@ -27,6 +27,7 @@ use feedbot_core::extract::{
 };
 use feedbot_core::options::{OptionDef, OptionDefault, OptionKind, OptionSpec};
 use feedbot_core::{Present, SiteMeta};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use url::Url;
 
@@ -93,14 +94,14 @@ pub struct BilibiliExtractor {
     device_cookie: Mutex<Option<String>>,
     wbi_key: Mutex<Option<wbi::WbiKey>>,
     /// Largest file the bot can send; video quality is picked to fit it.
-    max_upload_bytes: Option<u64>,
+    max_upload_bytes: Option<Arc<AtomicU64>>,
 }
 
 impl BilibiliExtractor {
     pub fn new(
         endpoints: BilibiliEndpoints,
         http: Arc<dyn HttpClient>,
-        max_upload_bytes: Option<u64>,
+        max_upload_bytes: Option<Arc<AtomicU64>>,
     ) -> Self {
         let auth = BilibiliAuth::new(&endpoints, http);
         Self {
@@ -113,6 +114,12 @@ impl BilibiliExtractor {
             wbi_key: Mutex::new(None),
             max_upload_bytes,
         }
+    }
+
+    pub(crate) fn max_upload_bytes(&self) -> Option<u64> {
+        self.max_upload_bytes
+            .as_ref()
+            .map(|limit| limit.load(Ordering::Relaxed))
     }
 }
 

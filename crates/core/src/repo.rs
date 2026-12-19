@@ -77,6 +77,16 @@ pub trait SubscriptionRepo: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<u64, StoreError>;
     async fn list_for_chat(&self, chat_id: i64) -> Result<Vec<Subscription>, StoreError>;
+    /// Enable/disable a subscription (resetting `fail_count` when enabling) and
+    /// optionally replace its `raw_args`.
+    async fn set_subscription_enabled(
+        &self,
+        id: Uuid,
+        chat_id: i64,
+        enabled: bool,
+        raw_args: Option<&str>,
+        next_due_at: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
     async fn delete_subscription(&self, id: Uuid, chat_id: i64) -> Result<bool, StoreError>;
     async fn subscription_exists(&self, id: Uuid) -> Result<bool, StoreError>;
 }

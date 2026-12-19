@@ -87,6 +87,8 @@ pub enum UiCallback {
     Set(String),
     Logout(String),
     CancelLogin,
+    ToggleSub(String),
+    Unsub(String),
 }
 
 pub fn encode(cb: &UiCallback) -> String {
@@ -97,6 +99,8 @@ pub fn encode(cb: &UiCallback) -> String {
         UiCallback::Set(id) => format!("ui:set:{id}"),
         UiCallback::Logout(id) => format!("ui:logout:{id}"),
         UiCallback::CancelLogin => "ui:cancel".into(),
+        UiCallback::ToggleSub(id) => format!("ui:subt:{id}"),
+        UiCallback::Unsub(id) => format!("ui:subd:{id}"),
     }
 }
 
@@ -116,6 +120,8 @@ pub fn decode(data: &str) -> Option<UiCallback> {
         "login" => Some(UiCallback::Login(id.into())),
         "set" => Some(UiCallback::Set(id.into())),
         "logout" => Some(UiCallback::Logout(id.into())),
+        "subt" => Some(UiCallback::ToggleSub(id.into())),
+        "subd" => Some(UiCallback::Unsub(id.into())),
         _ => None,
     }
 }
@@ -219,6 +225,8 @@ mod tests {
             UiCallback::Set("pixiv".into()),
             UiCallback::Logout("px".into()),
             UiCallback::CancelLogin,
+            UiCallback::ToggleSub("550e8400-e29b-41d4-a716-446655440000".into()),
+            UiCallback::Unsub("550e8400-e29b-41d4-a716-446655440000".into()),
         ];
         for cb in cases {
             assert_eq!(decode(&encode(&cb)), Some(cb));

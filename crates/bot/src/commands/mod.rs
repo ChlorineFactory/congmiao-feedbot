@@ -24,6 +24,7 @@ pub(crate) use account::logout_html;
 pub use help::{help_overview, help_platform, help_platform_page, usage_login};
 pub(crate) use set::set_view_page;
 pub use set::usage_set;
+pub(crate) use sub::subs_pages;
 pub use sub::{usage_sub, usage_unsub};
 
 #[derive(BotCommands, Clone, Debug)]
@@ -45,6 +46,8 @@ pub enum Command {
     Unsub(String),
     #[command(description = "查看本会话订阅")]
     Subs,
+    #[command(description = "查看当前运行状态与上传上限")]
+    Status,
     #[command(description = "取消进行中的登录或排队任务")]
     Cancel,
     #[command(description = "关于本 bot")]
@@ -157,6 +160,10 @@ pub async fn handle(
         Command::Sub(rest) => subscribe(&bot, &msg, &app, rest).await?,
         Command::Unsub(rest) => unsubscribe(&bot, &msg, &app, rest).await?,
         Command::Subs => list_subs(&bot, &msg, &app).await?,
+        Command::Status => {
+            let text = status_page(&app, &msg).await;
+            ui::send_page(&bot, msg.chat.id, text, None).await?;
+        }
         Command::Cancel => {
             let Some(user) = msg.from.as_ref() else {
                 return Ok(());
@@ -217,6 +224,50 @@ pub fn about_bot() -> String {
         "CongMiaoFeedBot",
         Some("会从链接里解析媒体并发送到当前会话。直接发送链接即可。"),
         &[ui::section("下一步", "/help")],
+    )
+}
+
+async fn status_page(app: &App, msg: &Message) -> String {
+    let effective_bytes = app.pipeline.media.max_upload_bytes();
+    let effective_mib = effective_bytes / (1024 * 1024);
+    let initial_mib = app.runtime.initial_upload_bytes / (1024 * 1024);
+    let downgraded = effective_bytes < app.runtime.initial_upload_bytes;
+
+    let mut api_lines = vec![format!(
+        "服务：{}",
+        ui::placeholder(app.runtime.telegram_service)
+    )];
+    if is_private(msg) && app.is_admin(user_id(msg)) {
+        api_lines.push(format!(
+            "地址：{}",
+            ui::placeholder(&app.runtime.telegram_endpoint)
+        ));
+    }
+    let limit_note = if downgraded {
+        format!(
+            "{effective_mib} MiB（启动时 {initial_mib} MiB，已因 HTTP 413 自动降级，重启可恢复）"
+        )
+    } else {
+        format!("{effective_mib} MiB（{}）", app.runtime.limit_mode)
+    };
+    api_lines.push(format!("上传上限：{limit_note}"));
+
+    let queue_line = format!("排队任务：{} / {}", app.jobs.pending(), app.jobs.capacity());
+    let subs_line = match app.store.list_for_chat(msg.chat.id.0).await {
+        Ok(list) => {
+            let enabled = list.iter().filter(|s| s.enabled).count();
+            format!("本会话订阅：{enabled} 启用 / {} 总计", list.len())
+        }
+        Err(_) => "本会话订阅：暂时无法读取".into(),
+    };
+
+    ui::compose(
+        "运行状态",
+        Some(&format!("版本 {}", env!("CARGO_PKG_VERSION"))),
+        &[
+            ui::section("Telegram Bot API", &api_lines.join("\n")),
+            ui::section("队列与订阅", &format!("{queue_line}\n{subs_line}")),
+        ],
     )
 }
 

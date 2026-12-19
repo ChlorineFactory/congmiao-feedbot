@@ -7,7 +7,7 @@ use feedbot_bot::queue::{JobQueue, prepare_recovery, run_recovery};
 use feedbot_bot::transport::{self, Transport};
 use feedbot_bot::worker;
 use feedbot_bot::{
-    Access, App, ChunkedAlbums, MediaTools, OverflowSink, Pipeline,
+    Access, App, ChunkedAlbums, MediaTools, OverflowSink, Pipeline, RuntimeInfo,
     TELEGRAM_CLOUD_MAX_UPLOAD_BYTES, TELEGRAM_LOCAL_MAX_UPLOAD_BYTES, TelegramPublisher,
     TelegraphOverflow, build_bot, semaphores, user_limiter,
 };
@@ -71,6 +71,7 @@ async fn main() -> anyhow::Result<()> {
         "configured Telegram Bot API"
     );
 
+    let max_upload_limit = Arc::new(AtomicU64::new(max_upload_bytes));
     let ytdlp: Arc<dyn Ytdlp> = Arc::new(
         YtdlpCli::new(&cfg.ytdlp.bin)
             .with_download_timeout(Duration::from_secs(cfg.ytdlp.download_timeout_secs))
@@ -94,7 +95,7 @@ async fn main() -> anyhow::Result<()> {
             user_by_screen_name: cfg.x.user_by_screen_name.clone(),
             user_media: cfg.x.user_media.clone(),
         },
-        max_upload_bytes: Some(max_upload_bytes),
+        max_upload_bytes: Some(max_upload_limit.clone()),
     }));
     let extract_ctx = ExtractCtx::new(http, ytdlp);
     let downloader = Downloader::build(
@@ -154,7 +155,7 @@ async fn main() -> anyhow::Result<()> {
                 processor: media,
                 ytdlp: extract_ctx.ytdlp.clone(),
                 limit: media_limit,
-                max_upload_bytes: Arc::new(AtomicU64::new(max_upload_bytes)),
+                max_upload_bytes: max_upload_limit,
                 max_photo_bytes: cfg.output.max_photo_bytes,
             },
             extract_ctx: extract_ctx.clone(),
@@ -164,6 +165,12 @@ async fn main() -> anyhow::Result<()> {
             overflow,
         },
         sub_interval: Duration::from_secs(cfg.feed.sub_interval_secs),
+        runtime: RuntimeInfo {
+            telegram_service: api_kind.as_str(),
+            telegram_endpoint: api_endpoint.clone(),
+            limit_mode,
+            initial_upload_bytes: max_upload_bytes,
+        },
     });
 
     tracing::info!("registering Telegram commands");

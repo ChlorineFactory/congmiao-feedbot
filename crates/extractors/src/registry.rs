@@ -1,6 +1,7 @@
 use feedbot_core::{Extractor, ExtractorLookup, HttpClient, Ytdlp};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use url::Url;
 
 use feedbot_bilibili::{BilibiliEndpoints, BilibiliExtractor};
@@ -26,8 +27,9 @@ pub struct ExtractorSites {
     pub netease: NeteaseEndpoints,
     pub x: XQueryIds,
     /// Largest file the bot can upload; extractors that can choose a quality
-    /// pick one that fits.
-    pub max_upload_bytes: Option<u64>,
+    /// pick one that fits. Shared with the worker so runtime 413 fallbacks take
+    /// effect immediately.
+    pub max_upload_bytes: Option<Arc<AtomicU64>>,
 }
 
 pub struct ExtractorRegistry {

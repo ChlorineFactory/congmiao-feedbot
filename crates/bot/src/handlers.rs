@@ -112,6 +112,83 @@ async fn handle_callback(
                 bot.send_message(msg.chat.id, "已退出登录。").await?;
             }
         }
+        UiCallback::ToggleSub(id) => {
+            if !app.can_manage_chat(msg.chat.id, user_id, private).await {
+                bot.answer_callback_query(q.id)
+                    .text("只有群管理员可以管理本群订阅")
+                    .show_alert(true)
+                    .await
+                    .ok();
+                return Ok(());
+            }
+            let Ok(uuid) = uuid::Uuid::parse_str(&id) else {
+                bot.answer_callback_query(q.id)
+                    .text("订阅 id 无效")
+                    .await
+                    .ok();
+                return Ok(());
+            };
+            let list = app.store.list_for_chat(msg.chat.id.0).await?;
+            let Some(sub) = list.iter().find(|s| s.id == uuid) else {
+                bot.answer_callback_query(q.id)
+                    .text("没找到该订阅")
+                    .await
+                    .ok();
+                return Ok(());
+            };
+            let next_enabled = !sub.enabled;
+            app.store
+                .set_subscription_enabled(
+                    uuid,
+                    msg.chat.id.0,
+                    next_enabled,
+                    None,
+                    time::OffsetDateTime::now_utc(),
+                )
+                .await?;
+            let pages = commands::subs_pages(&app, msg.chat.id.0).await?;
+            if let Some((text, kb)) = pages.into_iter().next() {
+                let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
+            }
+            bot.answer_callback_query(q.id)
+                .text(if next_enabled {
+                    "已恢复订阅"
+                } else {
+                    "已停用订阅"
+                })
+                .await
+                .ok();
+        }
+        UiCallback::Unsub(id) => {
+            if !app.can_manage_chat(msg.chat.id, user_id, private).await {
+                bot.answer_callback_query(q.id)
+                    .text("只有群管理员可以管理本群订阅")
+                    .show_alert(true)
+                    .await
+                    .ok();
+                return Ok(());
+            }
+            let Ok(uuid) = uuid::Uuid::parse_str(&id) else {
+                bot.answer_callback_query(q.id)
+                    .text("订阅 id 无效")
+                    .await
+                    .ok();
+                return Ok(());
+            };
+            let deleted = app.store.delete_subscription(uuid, msg.chat.id.0).await?;
+            let pages = commands::subs_pages(&app, msg.chat.id.0).await?;
+            if let Some((text, kb)) = pages.into_iter().next() {
+                let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
+            }
+            bot.answer_callback_query(q.id)
+                .text(if deleted {
+                    "已取消订阅"
+                } else {
+                    "没找到该订阅"
+                })
+                .await
+                .ok();
+        }
     }
     Ok(())
 }
@@ -122,7 +199,7 @@ pub async fn handle_url_message(bot: TgBot, msg: Message, app: Arc<App>) -> anyh
         return Ok(());
     }
     let private = matches!(msg.chat.kind, ChatKind::Private(_));
-    let raw_args = strip_urls(msg.text().unwrap_or(""), &found);
+    let raw_args = strip_urls(msg.text().or(msg.caption()).unwrap_or(""), &found);
     // Groups see plenty of unrelated links; only react to supported ones.
     let urls: Vec<url::Url> =
         dedupe_urls(&app.registry, found.into_iter().map(|f| f.url).collect())
@@ -188,9 +265,21 @@ struct FoundUrl {
 }
 
 fn extract_urls(msg: &Message) -> Vec<FoundUrl> {
+    if let Some(text) = msg.text() {
+        extract_urls_from_parts(text, msg.entities())
+    } else if let Some(caption) = msg.caption() {
+        extract_urls_from_parts(caption, msg.caption_entities())
+    } else {
+        Vec::new()
+    }
+}
+
+fn extract_urls_from_parts(
+    text: &str,
+    entities: Option<&[teloxide::types::MessageEntity]>,
+) -> Vec<FoundUrl> {
     let mut out = Vec::new();
-    let text = msg.text().unwrap_or("");
-    if let Some(entities) = msg.entities() {
+    if let Some(entities) = entities {
         for ent in entities {
             match &ent.kind {
                 MessageEntityKind::Url => {
@@ -340,5 +429,16 @@ mod tests {
             urls.iter().map(|u| Url::parse(u).unwrap()).collect(),
         );
         assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn extract_urls_from_caption_parts_finds_text_and_entities() {
+        let caption = "好图 https://www.pixiv.net/artworks/123 +sp";
+        let found = extract_urls_from_parts(caption, None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].url.as_str(), "https://www.pixiv.net/artworks/123");
+        let rest = strip_urls(caption, &found);
+        let (tokens, _) = feedbot_core::split_option_tokens(&rest);
+        assert_eq!(tokens, vec!["+sp"]);
     }
 }

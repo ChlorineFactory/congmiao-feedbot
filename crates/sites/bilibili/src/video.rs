@@ -50,7 +50,7 @@ pub(super) async fn extracted_from_view(
         &data,
         play.get("data").unwrap_or(&Value::Null),
         height,
-        this.max_upload_bytes,
+        this.max_upload_bytes(),
         cookie,
         this.cdn,
     )

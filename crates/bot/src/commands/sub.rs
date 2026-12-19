@@ -2,16 +2,18 @@
 
 use feedbot_extractors::ExtractorRegistry;
 use teloxide::prelude::*;
+use teloxide::types::InlineKeyboardMarkup;
 use teloxide::utils::html;
 
 use super::{admin_only, is_private, user_id};
 use crate::app::App;
-use crate::ui;
+use crate::ui::{self, UiCallback};
 use feedbot_core::{Subscription, load_saved_options, split_option_tokens};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 const MAX_SUBS_PER_CHAT: usize = 50;
+const MAX_SUBS_PER_PAGE: usize = 15;
 
 pub fn usage_sub(registry: &ExtractorRegistry) -> String {
     ui::compose(
@@ -116,7 +118,61 @@ pub(super) async fn subscribe(
     }
     let canonical = app.registry.canonicalize(&url).to_string();
     let existing = app.store.list_for_chat(msg.chat.id.0).await?;
+    let raw_args = tokens.join(" ");
     if let Some(dup) = existing.iter().find(|s| s.source_ref == canonical) {
+        if !dup.enabled {
+            let new_args = (!raw_args.is_empty()).then_some(raw_args.as_str());
+            app.store
+                .set_subscription_enabled(
+                    dup.id,
+                    msg.chat.id.0,
+                    true,
+                    new_args,
+                    OffsetDateTime::now_utc(),
+                )
+                .await?;
+            ui::send_page(
+                bot,
+                msg.chat.id,
+                ui::compose(
+                    "已恢复订阅",
+                    Some("该已停用的订阅已重新启用并重置失败计数。"),
+                    &[ui::section(
+                        "订阅 id",
+                        &ui::placeholder(&dup.id.to_string()),
+                    )],
+                ),
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+        if !raw_args.is_empty() && raw_args != dup.raw_args {
+            app.store
+                .set_subscription_enabled(
+                    dup.id,
+                    msg.chat.id.0,
+                    true,
+                    Some(raw_args.as_str()),
+                    dup.next_due_at,
+                )
+                .await?;
+            ui::send_page(
+                bot,
+                msg.chat.id,
+                ui::compose(
+                    "已更新订阅参数",
+                    Some("后续推送将使用新的参数。"),
+                    &[
+                        ui::section("订阅 id", &ui::placeholder(&dup.id.to_string())),
+                        ui::section("参数", &ui::placeholder(&raw_args)),
+                    ],
+                ),
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
         ui::send_page(
             bot,
             msg.chat.id,
@@ -155,7 +211,7 @@ pub(super) async fn subscribe(
         user_id: uid,
         extractor_id: ext.id().into(),
         source_ref: canonical,
-        raw_args: tokens.join(" "),
+        raw_args,
         cursor: None,
         interval_secs: i64::try_from(app.sub_interval.as_secs()).unwrap_or(i64::MAX),
         enabled: true,
@@ -277,37 +333,44 @@ pub(super) async fn list_subs(
     msg: &Message,
     app: &App,
 ) -> anyhow::Result<()> {
-    let list = app.store.list_for_chat(msg.chat.id.0).await?;
+    let pages = subs_pages(app, msg.chat.id.0).await?;
+    for (text, kb) in pages {
+        ui::send_page(bot, msg.chat.id, text, kb).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn subs_pages(
+    app: &App,
+    chat_id: i64,
+) -> anyhow::Result<Vec<(String, Option<InlineKeyboardMarkup>)>> {
+    let list = app.store.list_for_chat(chat_id).await?;
     if list.is_empty() {
-        ui::send_page(
-            bot,
-            msg.chat.id,
+        return Ok(vec![(
             ui::compose(
                 "订阅",
                 Some("当前没有订阅。"),
                 &[ui::section("下一步", "/sub 加链接")],
             ),
             None,
-        )
-        .await?;
-        return Ok(());
+        )]);
     }
-    for page in format_sub_pages(
+    Ok(format_sub_pages_with_controls(
         "订阅",
         None,
         &[],
         &list,
         &[ui::section(
             "取消",
-            &format!("/unsub {}", ui::placeholder("<订阅id>")),
+            &format!(
+                "点击下方按钮，或发送 /unsub {}",
+                ui::placeholder("<订阅id>")
+            ),
         )],
-    ) {
-        ui::send_page(bot, msg.chat.id, page, None).await?;
-    }
-    Ok(())
+    ))
 }
 
-fn format_sub_entry(s: &Subscription) -> String {
+fn format_sub_entry(index: usize, s: &Subscription) -> String {
     let status = if !s.enabled {
         "  （已停用）".to_string()
     } else if s.needs_login {
@@ -315,12 +378,39 @@ fn format_sub_entry(s: &Subscription) -> String {
     } else {
         String::new()
     };
+    let args = if s.raw_args.is_empty() {
+        String::new()
+    } else {
+        format!("  {}", ui::placeholder(&s.raw_args))
+    };
     format!(
-        "<code>{}</code>  {}{status}\n{}",
+        "<b>#{index}</b>  <code>{}</code>  {}{args}{status}\n{}",
         s.id,
         html::escape(&s.extractor_id),
         html::escape(&s.source_ref)
     )
+}
+
+fn sub_controls(subs: &[(usize, &Subscription)]) -> Option<InlineKeyboardMarkup> {
+    if subs.is_empty() {
+        return None;
+    }
+    let rows = subs
+        .iter()
+        .map(|(num, s)| {
+            let id = s.id.to_string();
+            let toggle_label = if s.enabled {
+                format!("#{num} 停用")
+            } else {
+                format!("#{num} 恢复")
+            };
+            vec![
+                (toggle_label, UiCallback::ToggleSub(id.clone())),
+                (format!("#{num} 退订"), UiCallback::Unsub(id)),
+            ]
+        })
+        .collect();
+    Some(ui::keyboard(rows))
 }
 
 fn format_sub_pages(
@@ -330,12 +420,29 @@ fn format_sub_pages(
     list: &[Subscription],
     suffix_sections: &[String],
 ) -> Vec<String> {
-    let items: Vec<String> = list.iter().map(format_sub_entry).collect();
+    format_sub_pages_with_controls(heading, lead, prefix_sections, list, suffix_sections)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
+
+fn format_sub_pages_with_controls(
+    heading: &str,
+    lead: Option<&str>,
+    prefix_sections: &[String],
+    list: &[Subscription],
+    suffix_sections: &[String],
+) -> Vec<(String, Option<InlineKeyboardMarkup>)> {
+    let items: Vec<String> = list
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format_sub_entry(i + 1, s))
+        .collect();
     let mut pages = Vec::new();
     let mut start = 0;
     while start < items.len() {
         let mut end = start + 1;
-        while end < items.len() {
+        while end < items.len() && end - start < MAX_SUBS_PER_PAGE {
             let candidate_body = ui::join_blocks(&items[start..=end]);
             let mut sections = Vec::new();
             if pages.is_empty() {
@@ -365,10 +472,18 @@ fn format_sub_pages(
         if end == items.len() {
             sections.extend_from_slice(suffix_sections);
         }
-        pages.push(ui::compose(
-            heading,
-            if pages.is_empty() { lead } else { None },
-            &sections,
+        let slice: Vec<(usize, &Subscription)> = list[start..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, s)| (start + offset + 1, s))
+            .collect();
+        pages.push((
+            ui::compose(
+                heading,
+                if pages.is_empty() { lead } else { None },
+                &sections,
+            ),
+            sub_controls(&slice),
         ));
         start = end;
     }

@@ -506,6 +506,44 @@ impl SubscriptionRepo for SqliteStore {
         rows.iter().map(Self::sub_from_row).collect()
     }
 
+    async fn set_subscription_enabled(
+        &self,
+        id: Uuid,
+        chat_id: i64,
+        enabled: bool,
+        raw_args: Option<&str>,
+        next_due_at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let res = if enabled {
+            sqlx::query(
+                "UPDATE subscriptions
+                 SET enabled = 1, fail_count = 0, needs_login = 0, next_due_at = ?,
+                     raw_args = COALESCE(?, raw_args)
+                 WHERE id = ? AND chat_id = ?",
+            )
+            .bind(Self::fmt_time(next_due_at))
+            .bind(raw_args)
+            .bind(id.to_string())
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await
+            .db()?
+        } else {
+            sqlx::query(
+                "UPDATE subscriptions
+                 SET enabled = 0, raw_args = COALESCE(?, raw_args)
+                 WHERE id = ? AND chat_id = ?",
+            )
+            .bind(raw_args)
+            .bind(id.to_string())
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await
+            .db()?
+        };
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn delete_subscription(&self, id: Uuid, chat_id: i64) -> Result<bool, StoreError> {
         let id = id.to_string();
         let mut tx = self.pool.begin().await.db()?;
@@ -1081,5 +1119,38 @@ mod tests {
                 .iter()
                 .any(|d| d.needs_login)
         );
+    }
+
+    #[tokio::test]
+    async fn set_subscription_enabled_toggles_resets_failures_and_updates_args() {
+        let (_dir, s) = store().await;
+        let now = OffsetDateTime::now_utc();
+        let mut sub = subscription(7, "pixiv");
+        sub.raw_args = "+q:regular".into();
+        sub.fail_count = 5;
+        sub.enabled = false;
+        sub.needs_login = true;
+        s.insert_subscription(&sub).await.unwrap();
+
+        assert!(
+            s.set_subscription_enabled(sub.id, sub.chat_id, true, None, now)
+                .await
+                .unwrap()
+        );
+        let list = s.list_for_chat(sub.chat_id).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].enabled);
+        assert_eq!(list[0].fail_count, 0);
+        assert!(!list[0].needs_login);
+        assert_eq!(list[0].raw_args, "+q:regular");
+
+        assert!(
+            s.set_subscription_enabled(sub.id, sub.chat_id, false, Some("+q:original"), now)
+                .await
+                .unwrap()
+        );
+        let list = s.list_for_chat(sub.chat_id).await.unwrap();
+        assert!(!list[0].enabled);
+        assert_eq!(list[0].raw_args, "+q:original");
     }
 }

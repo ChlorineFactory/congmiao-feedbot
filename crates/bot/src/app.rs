@@ -31,6 +31,16 @@ pub struct App {
     pub pipeline: Pipeline,
     /// Poll interval given to new subscriptions.
     pub sub_interval: Duration,
+    /// Startup metadata surfaced by `/status`.
+    pub runtime: RuntimeInfo,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeInfo {
+    pub telegram_service: &'static str,
+    pub telegram_endpoint: String,
+    pub limit_mode: &'static str,
+    pub initial_upload_bytes: u64,
 }
 
 pub struct Access {

@@ -12,7 +12,7 @@ pub mod ui;
 pub mod worker;
 
 pub use app::{
-    Access, App, MediaTools, Pipeline, TELEGRAM_CLOUD_MAX_UPLOAD_BYTES,
+    Access, App, MediaTools, Pipeline, RuntimeInfo, TELEGRAM_CLOUD_MAX_UPLOAD_BYTES,
     TELEGRAM_LOCAL_MAX_UPLOAD_BYTES, TgBot, build_bot, semaphores, user_limiter,
 };
 pub use publisher::{ChunkedAlbums, OverflowSink, TelegramPublisher};
