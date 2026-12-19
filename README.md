@@ -70,6 +70,13 @@ from v1, whose migrations differ.
   `docker compose --profile telegram-local up -d`. When moving an existing bot
   from the cloud API, follow [Telegram's logOut instructions](https://core.telegram.org/bots/api#logout).
 
+With `output.max_upload_bytes = 0` (default), FeedBot automatically detects
+whether `telegram.api_url` points to `api.telegram.org` (50 MiB), a local
+`telegram-bot-api` server (up to 2000 MiB, capped by `output.max_download_bytes`),
+or a custom proxy (50 MiB, and falls back to 50 MiB automatically on HTTP 413).
+If your local `telegram-bot-api` is behind a public-domain reverse proxy, set
+`FEEDBOT__OUTPUT__MAX_UPLOAD_BYTES` explicitly (e.g. `2097152000`).
+
 Telegram Bot API requests, including uploads, have a 180-second default timeout.
 Set `FEEDBOT__TELEGRAM__REQUEST_TIMEOUT_SECS` to change it.
 
@@ -134,7 +141,8 @@ export FEEDBOT__TELEGRAPH__ACCESS_TOKEN=...
 - `/set pixiv +q:original` — default options. In a private chat this sets your personal defaults; in a group it sets the group default (group admins only). Personal defaults win over group defaults; `-q` clears a value
 - `/sub <link> [+options]` — subscribe the current chat to a user page / channel / playlist. The first poll only records existing items; afterwards new items are pushed through the normal link pipeline with the given options. In groups only admins can `/sub` / `/unsub`
   - Subscribable: Pixiv user pages, YouTube channels / playlists, NetEase playlists / albums, Bilibili spaces (`space.bilibili.com/{uid}` for all dynamics, `/{uid}/video` for uploads only; video dynamics are pushed as the video), X profiles (`x.com/{user}` or `/{user}/media`: the user's own posts with media, no retweets; requires `/login x` by the subscriber first, and polls use that login)
-- `/subs` / `/unsub <id>` — list / remove subscriptions of this chat
+- `/subs` / `/unsub <id>` — list / toggle / remove subscriptions of this chat (supports inline buttons and re-enabling disabled subscriptions via `/sub`)
+- `/status` — show active Telegram Bot API service, effective upload limit, queue depth, and chat subscription counts
 - `/cancel` — leave a pending login and cancel your queued or running jobs
 - Send a Pixiv, X, YouTube, Bilibili, or NetEase link to extract:
   - `https://www.pixiv.net/artworks/...`
@@ -144,8 +152,6 @@ export FEEDBOT__TELEGRAPH__ACCESS_TOKEN=...
   - live streams send the cover image; ended VODs send video
   - Bilibili `BV`/`AV` / bangumi / live cover / opus / audio / column (`+q:1080|720|480`)
   - NetEase song (audio + cover), MV, album/playlist cover + track list
-
-Subscribable sources: Pixiv `users/{id}`, YouTube `@handle` / `channel/{id}` / `playlist?list=`, NetEase playlist / album.
 
 In groups the bot only reacts to links it can handle. Each user may submit
 `limits.per_user_per_minute` links per minute.
