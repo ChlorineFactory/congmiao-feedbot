@@ -9,7 +9,7 @@ use crate::publisher::{ChunkedAlbums, OverflowCtx, OverflowSink};
 use feedbot_core::extract::{Extracted, MediaItem, MediaKind, MediaSource};
 use feedbot_core::{CachedPage, HttpClient, HttpRequest, MediaCacheRepo, PublishError};
 use http::HeaderMap;
-use http::header::{CONTENT_TYPE, COOKIE, HeaderValue, REFERER};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderValue, REFERER};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -74,14 +74,16 @@ impl Telegraph {
     }
 
     fn hotlink(&self, url: &Url, headers: &HeaderMap) -> Option<Url> {
+        if headers.contains_key(COOKIE) || headers.contains_key(AUTHORIZATION) {
+            return None;
+        }
         let host = url.host_str()?.to_ascii_lowercase();
         if let Some(proxy) = self.settings.image_proxies.get(&host) {
             let mut proxied = url.clone();
             proxied.set_host(Some(proxy)).ok()?;
             return Some(proxied);
         }
-        let needs_headers = headers.contains_key(REFERER) || headers.contains_key(COOKIE);
-        (!needs_headers).then(|| url.clone())
+        (!headers.contains_key(REFERER)).then(|| url.clone())
     }
 
     async fn create_page(
@@ -188,12 +190,19 @@ fn unwrap_response(value: Value) -> Result<Value, PublishError> {
 }
 
 fn page_title(extracted: &Extracted) -> String {
-    extracted
+    let title = extracted
         .title
         .as_deref()
-        .or(extracted.author.as_deref())
-        .filter(|t| !t.trim().is_empty())
-        .map(|t| t.trim().to_string())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let author = extracted
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    title
+        .or(author)
+        .map(str::to_string)
         .unwrap_or_else(|| extracted.canonical_url.to_string())
 }
 
@@ -267,15 +276,32 @@ impl TelegraphOverflow {
     }
 }
 
+fn page_cache_key(
+    source_key: &str,
+    items: &[MediaItem],
+    proxies: &HashMap<String, String>,
+) -> String {
+    let mut pairs: Vec<(&str, &str)> = proxies
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_unstable();
+    let proxy_tag = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{source_key}#{}#{proxy_tag}",
+        feedbot_core::items_fingerprint(items)
+    )
+}
+
 #[async_trait::async_trait]
 impl OverflowSink for TelegraphOverflow {
     async fn publish_page(&self, extracted: &Extracted, source_key: &str) -> Option<Url> {
-        if extracted.items.len() <= self.fallback.threshold() {
+        if extracted.nsfw || extracted.items.len() <= self.fallback.threshold() {
             return None;
-        }
-        let items = i64::try_from(extracted.items.len()).unwrap_or(i64::MAX);
-        if let Some(url) = self.cached(source_key, items).await {
-            return Some(url);
         }
         let Some(images) = self.telegraph.image_urls(&extracted.items) else {
             info!(
@@ -284,13 +310,22 @@ impl OverflowSink for TelegraphOverflow {
             );
             return None;
         };
+        let items = i64::try_from(extracted.items.len()).unwrap_or(i64::MAX);
+        let cache_key = page_cache_key(
+            source_key,
+            &extracted.items,
+            &self.telegraph.settings.image_proxies,
+        );
+        if let Some(url) = self.cached(&cache_key, items).await {
+            return Some(url);
+        }
         match self.telegraph.create_page(extracted, &images).await {
             Ok(url) => {
                 let page = CachedPage {
                     url: url.to_string(),
                     items,
                 };
-                if let Err(e) = self.cache.put_page(source_key, &page).await {
+                if let Err(e) = self.cache.put_page(&cache_key, &page).await {
                     warn!(error = %e, "failed to cache page");
                 }
                 Some(url)
@@ -406,6 +441,25 @@ mod tests {
         let mut video = photo("https://pbs.twimg.com/v.mp4", false);
         video.kind = MediaKind::Video;
         assert!(plain.image_urls(&[video]).is_none());
+
+        let mut with_cookie = photo("https://i.pximg.net/img-original/1_p0.png", false);
+        if let MediaSource::Direct { headers, .. } = &mut with_cookie.source {
+            headers.insert(COOKIE, HeaderValue::from_static("PHPSESSID=1"));
+        }
+        assert!(proxied.image_urls(&[with_cookie]).is_none());
+
+        let mut with_auth = photo("https://i.pximg.net/img-original/1_p0.png", false);
+        if let MediaSource::Direct { headers, .. } = &mut with_auth.source {
+            headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+        }
+        assert!(proxied.image_urls(&[with_auth]).is_none());
+    }
+
+    #[test]
+    fn page_title_falls_back_from_whitespace_title_to_author() {
+        let mut ex = extracted(vec![]);
+        ex.title = Some("   ".into());
+        assert_eq!(page_title(&ex), "artist");
     }
 
     #[test]
@@ -480,6 +534,9 @@ mod tests {
         ) -> Result<(), feedbot_core::StoreError> {
             Ok(())
         }
+        async fn delete_cache(&self, _source_key: &str) -> Result<(), feedbot_core::StoreError> {
+            Ok(())
+        }
         async fn get_page(
             &self,
             source_key: &str,
@@ -549,5 +606,42 @@ mod tests {
         let three = extracted(vec![open(), open(), open()]);
         let url = sink.publish_page(&three, "k").await.unwrap();
         assert_eq!(url.as_str(), "https://telegra.ph/b");
+    }
+
+    #[tokio::test]
+    async fn nsfw_skips_telegraph_and_proxy_change_misses_page_cache() {
+        let http = fake(vec![
+            json!({ "ok": true, "result": { "url": "https://telegra.ph/p1" } }),
+            json!({ "ok": true, "result": { "url": "https://telegra.ph/p2" } }),
+        ]);
+        let cache = Arc::new(PageCache::default());
+        let guarded = || photo("https://i.pximg.net/a.png", true);
+        let mut nsfw = extracted(vec![guarded(), guarded()]);
+        nsfw.nsfw = true;
+
+        let sink1 = TelegraphOverflow::new(
+            http.clone(),
+            cache.clone(),
+            settings("tok", &[("i.pximg.net", "proxy1.example")]),
+            1,
+        );
+        assert!(sink1.publish_page(&nsfw, "k").await.is_none());
+
+        let sfw = extracted(vec![guarded(), guarded()]);
+        assert_eq!(
+            sink1.publish_page(&sfw, "k").await.unwrap().as_str(),
+            "https://telegra.ph/p1"
+        );
+
+        let sink2 = TelegraphOverflow::new(
+            http,
+            cache,
+            settings("tok", &[("i.pximg.net", "proxy2.example")]),
+            1,
+        );
+        assert_eq!(
+            sink2.publish_page(&sfw, "k").await.unwrap().as_str(),
+            "https://telegra.ph/p2"
+        );
     }
 }

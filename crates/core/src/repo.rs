@@ -41,6 +41,7 @@ pub trait JobRepo: Send + Sync {
 pub trait MediaCacheRepo: Send + Sync {
     async fn get_cache_all(&self, source_key: &str) -> Result<Vec<MediaCacheEntry>, StoreError>;
     async fn put_many(&self, entries: &[MediaCacheEntry]) -> Result<(), StoreError>;
+    async fn delete_cache(&self, source_key: &str) -> Result<(), StoreError>;
     /// Page published for `source_key` instead of albums (Telegraph).
     async fn get_page(&self, source_key: &str) -> Result<Option<CachedPage>, StoreError>;
     async fn put_page(&self, source_key: &str, page: &CachedPage) -> Result<(), StoreError>;
@@ -77,10 +78,12 @@ pub trait SubscriptionRepo: Send + Sync {
     ) -> Result<u64, StoreError>;
     async fn list_for_chat(&self, chat_id: i64) -> Result<Vec<Subscription>, StoreError>;
     async fn delete_subscription(&self, id: Uuid, chat_id: i64) -> Result<bool, StoreError>;
+    async fn subscription_exists(&self, id: Uuid) -> Result<bool, StoreError>;
 }
 
 #[async_trait]
 pub trait SeenRepo: Send + Sync {
+    async fn is_seen(&self, subscription_id: Uuid, item_key: &str) -> Result<bool, StoreError>;
     async fn insert_if_new(
         &self,
         subscription_id: Uuid,
@@ -109,6 +112,7 @@ pub trait SettingsRepo: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct StoredCredentialMeta {
+    pub id: Uuid,
     pub extractor_id: String,
     pub scope: Scope,
     pub scope_id: i64,
@@ -151,9 +155,10 @@ pub trait CredentialRepo: Send + Sync {
         extractor_id: &str,
         scope: Scope,
         scope_id: i64,
+        expected_id: Option<Uuid>,
         status: CredentialStatus,
         credential: Option<&Credential>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
 }
 
 #[async_trait]

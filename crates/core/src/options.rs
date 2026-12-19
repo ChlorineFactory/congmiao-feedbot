@@ -3,6 +3,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use thiserror::Error;
 
@@ -208,23 +209,25 @@ impl OptionValues {
 
     /// Stable fingerprint of options that affect produced media, for cache keys.
     pub fn fingerprint(&self, spec: &OptionSpec) -> String {
-        let mut parts: Vec<(String, String)> = Vec::new();
+        let mut parts: Vec<(&str, String)> = Vec::new();
         for def in spec.options {
             if !def.affects_output {
                 continue;
             }
             if let Some(value) = self.inner.get(def.name) {
-                parts.push((def.name.to_string(), value.to_string()));
+                parts.push((def.name, value.to_string()));
             }
         }
-        parts.sort_by(|a, b| a.0.cmp(&b.0));
-        let payload = parts
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        let digest = Sha256::digest(payload.as_bytes());
-        hex::encode(digest)
+        parts.sort_by(|a, b| a.0.cmp(b.0));
+        let mut hasher = Sha256::new();
+        hasher.update((parts.len() as u64).to_le_bytes());
+        for (k, v) in parts {
+            hasher.update((k.len() as u64).to_le_bytes());
+            hasher.update(k.as_bytes());
+            hasher.update((v.len() as u64).to_le_bytes());
+            hasher.update(v.as_bytes());
+        }
+        hex::encode(hasher.finalize())
     }
 
     pub fn cache_key(url: &str, spec: &OptionSpec, values: &Self) -> String {
@@ -392,6 +395,9 @@ fn parse_list(kind: &OptionKind, raw: &str) -> Result<Vec<OptionValue>, OptionEr
         unreachable!("parse_list called on non-list");
     };
     let items: Vec<&str> = raw.split(',').filter(|s| !s.is_empty()).collect();
+    if items.is_empty() {
+        return Err(OptionError::Invalid("参数值不能为空".into()));
+    }
     if items.len() > *max_len {
         return Err(OptionError::Invalid(format!(
             "列表最多 {max_len} 项，实际 {}",
@@ -420,7 +426,7 @@ fn parse_value(kind: &OptionKind, raw: &str) -> Result<OptionValue, OptionError>
             Ok(OptionValue::Int(n))
         }
         OptionKind::Str { max_len } => {
-            if raw.len() > *max_len {
+            if raw.chars().count() > *max_len {
                 return Err(OptionError::Invalid(format!("文本最长 {max_len} 字符")));
             }
             Ok(OptionValue::Str(raw.to_string()))
@@ -452,18 +458,22 @@ fn parse_value(kind: &OptionKind, raw: &str) -> Result<OptionValue, OptionError>
 
 /// `a-b`, or a single `n` meaning `n-n`.
 fn parse_range(raw: &str) -> Result<(i64, i64), OptionError> {
+    let trimmed = raw.trim();
     let int = |s: &str| {
         s.trim()
             .parse::<i64>()
             .map_err(|_| OptionError::Invalid(format!("`{s}` 不是整数或区间，例如 `3` 或 `1-5`")))
     };
-    match raw.split_once('-') {
-        Some((a, b)) => Ok((int(a)?, int(b)?)),
-        None => {
-            let n = int(raw)?;
-            Ok((n, n))
-        }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return Ok((n, n));
     }
+    if let Some(rel) = trimmed.get(1..).and_then(|s| s.find('-')) {
+        let idx = rel + 1;
+        return Ok((int(&trimmed[..idx])?, int(&trimmed[idx + 1..])?));
+    }
+    Err(OptionError::Invalid(format!(
+        "`{trimmed}` 不是整数或区间，例如 `3` 或 `1-5`"
+    )))
 }
 
 fn unknown(spec: &OptionSpec, token: &str) -> OptionError {
@@ -513,7 +523,7 @@ pub fn apply_actions(
     spec: &OptionSpec,
     base: &OptionValues,
     tokens: &[ParsedToken],
-) -> OptionValues {
+) -> Result<OptionValues, OptionError> {
     let mut out = base.clone();
     for token in tokens {
         match &token.action {
@@ -528,16 +538,46 @@ pub fn apply_actions(
                     out.insert(name, default.to_value());
                 }
             }
-            Action::ListAdd { name, items } => match out.inner.get_mut(name) {
-                Some(OptionValue::List(existing)) => {
-                    for item in items {
-                        if !existing.contains(item) {
-                            existing.push(item.clone());
+            Action::ListAdd { name, items } => {
+                let max_len = match spec.get(name).map(|d| &d.kind) {
+                    Some(OptionKind::List { max_len, .. }) => Some(*max_len),
+                    _ => None,
+                };
+                match out.inner.get_mut(name) {
+                    Some(OptionValue::List(existing)) => {
+                        for item in items {
+                            if !existing.contains(item) {
+                                existing.push(item.clone());
+                            }
+                        }
+                        if let Some(max) = max_len
+                            && existing.len() > max
+                        {
+                            return Err(OptionError::Invalid(format!(
+                                "列表最多 {max} 项，实际 {}",
+                                existing.len()
+                            )));
                         }
                     }
+                    _ => {
+                        let mut deduped = Vec::new();
+                        for item in items {
+                            if !deduped.contains(item) {
+                                deduped.push(item.clone());
+                            }
+                        }
+                        if let Some(max) = max_len
+                            && deduped.len() > max
+                        {
+                            return Err(OptionError::Invalid(format!(
+                                "列表最多 {max} 项，实际 {}",
+                                deduped.len()
+                            )));
+                        }
+                        out.insert(name, OptionValue::List(deduped));
+                    }
                 }
-                _ => out.insert(name, OptionValue::List(items.clone())),
-            },
+            }
             Action::ListRemove { name, items } => {
                 if let Some(OptionValue::List(existing)) = out.inner.get_mut(name) {
                     existing.retain(|v| !items.contains(v));
@@ -545,7 +585,7 @@ pub fn apply_actions(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Apply `/set` tokens to one stored layer (chat or user) without baking spec
@@ -560,19 +600,25 @@ pub fn apply_to_layer(
 ) -> Result<OptionValues, OptionError> {
     let parsed = parse_tokens(spec, inline_tokens)?;
     let mut out = layer.clone();
+    let mut cleared = HashSet::new();
     for token in &parsed {
         match &token.action {
-            Action::Set { name, value } => out.insert(name, value.clone()),
+            Action::Set { name, value } => {
+                cleared.remove(name.as_str());
+                out.insert(name, value.clone());
+            }
             Action::Clear { name } => {
+                cleared.insert(name.as_str());
                 out.remove(name);
             }
             Action::ListAdd { name, .. } | Action::ListRemove { name, .. } => {
                 if out.get(name).is_none()
+                    && !cleared.contains(name.as_str())
                     && let Some(inherited) = effective.get(name)
                 {
                     out.insert(name, inherited.clone());
                 }
-                out = apply_actions(spec, &out, std::slice::from_ref(token));
+                out = apply_actions(spec, &out, std::slice::from_ref(token))?;
             }
         }
     }
@@ -595,7 +641,7 @@ pub fn merge_layers(
         base.insert(k, v.clone());
     }
     let parsed = parse_tokens(spec, inline_tokens)?;
-    Ok(apply_actions(spec, &base, &parsed))
+    apply_actions(spec, &base, &parsed)
 }
 
 #[cfg(test)]
@@ -765,5 +811,101 @@ mod tests {
             leftover,
             ["hello", "-", "world", "+", "-", "-2026", "-曲名"]
         );
+    }
+
+    #[test]
+    fn list_edge_cases_clear_dedupe_and_max_len() {
+        let mut effective = OptionValues::new();
+        effective.insert(
+            "ids",
+            OptionValue::List(vec![OptionValue::Int(1), OptionValue::Int(2)]),
+        );
+        let updated = apply_to_layer(
+            &SPEC,
+            &OptionValues::new(),
+            &effective,
+            &["-ids".into(), "+ids:9".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            updated.get("ids"),
+            Some(&OptionValue::List(vec![OptionValue::Int(9)]))
+        );
+
+        assert!(merge_layers(&SPEC, &OptionValues::new(), &["+ids:".into()]).is_err());
+        let dedup = merge_layers(&SPEC, &OptionValues::new(), &["+ids:1,1".into()]).unwrap();
+        assert_eq!(
+            dedup.get("ids"),
+            Some(&OptionValue::List(vec![OptionValue::Int(1)]))
+        );
+        let overflow = merge_layers(
+            &SPEC,
+            &OptionValues::new(),
+            &["+ids:1,2,3,4,5".into(), "+ids:6,7,8,9".into()],
+        );
+        assert!(overflow.is_err());
+    }
+
+    #[test]
+    fn str_counts_chars_negative_ranges_and_fingerprint_collision() {
+        const EXTRA: OptionSpec = OptionSpec {
+            options: &[
+                OptionDef {
+                    name: "a",
+                    aliases: &[],
+                    kind: OptionKind::Str { max_len: 8 },
+                    default: None,
+                    affects_output: true,
+                    desc: "a",
+                },
+                OptionDef {
+                    name: "b",
+                    aliases: &[],
+                    kind: OptionKind::Str { max_len: 8 },
+                    default: None,
+                    affects_output: true,
+                    desc: "b",
+                },
+                OptionDef {
+                    name: "s",
+                    aliases: &[],
+                    kind: OptionKind::Str { max_len: 3 },
+                    default: None,
+                    affects_output: true,
+                    desc: "s",
+                },
+                OptionDef {
+                    name: "neg",
+                    aliases: &[],
+                    kind: OptionKind::IntRange { min: -10, max: 10 },
+                    default: None,
+                    affects_output: true,
+                    desc: "neg",
+                },
+            ],
+        };
+
+        assert!(merge_layers(&EXTRA, &OptionValues::new(), &["+s:猫猫猫".into()]).is_ok());
+        assert!(merge_layers(&EXTRA, &OptionValues::new(), &["+s:猫猫猫猫".into()]).is_err());
+
+        let single_neg = merge_layers(&EXTRA, &OptionValues::new(), &["+neg:-5".into()]).unwrap();
+        assert_eq!(
+            single_neg.get("neg"),
+            Some(&OptionValue::IntRange { start: -5, end: -5 })
+        );
+        let neg_range = merge_layers(&EXTRA, &OptionValues::new(), &["+neg:-5--1".into()]).unwrap();
+        assert_eq!(
+            neg_range.get("neg"),
+            Some(&OptionValue::IntRange { start: -5, end: -1 })
+        );
+
+        let one = merge_layers(&EXTRA, &OptionValues::new(), &["+a:1&b=2".into()]).unwrap();
+        let two = merge_layers(
+            &EXTRA,
+            &OptionValues::new(),
+            &["+a:1".into(), "+b:2".into()],
+        )
+        .unwrap();
+        assert_ne!(one.fingerprint(&EXTRA), two.fingerprint(&EXTRA));
     }
 }

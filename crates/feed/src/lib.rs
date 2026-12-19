@@ -13,6 +13,7 @@ use feedbot_core::{
 };
 use futures_util::StreamExt;
 use futures_util::stream;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -138,7 +139,7 @@ impl FeedScheduler {
                     if let Err(e) = self.poll_due().await {
                         warn!(error_kind = store_error_kind(&e), "failed to list due subscriptions");
                     }
-                    if let Err(e) = self.check_credentials().await {
+                    if let Err(e) = self.check_credentials(&cancel).await {
                         warn!(error_kind = store_error_kind(&e), "credential check storage failure");
                     }
                     if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
@@ -158,7 +159,7 @@ impl FeedScheduler {
         }
         stream::iter(due)
             .for_each_concurrent(self.settings.poll_concurrency.max(1), |sub| async move {
-                if let Err(e) = self.poll_and_record(&sub, now).await {
+                if let Err(e) = self.poll_and_record(&sub).await {
                     warn!(
                         sub = %sub.id,
                         extractor = %sub.extractor_id,
@@ -171,14 +172,12 @@ impl FeedScheduler {
         Ok(())
     }
 
-    async fn poll_and_record(
-        &self,
-        sub: &Subscription,
-        now: OffsetDateTime,
-    ) -> Result<(), StoreError> {
-        match self.poll(sub).await {
+    async fn poll_and_record(&self, sub: &Subscription) -> Result<(), StoreError> {
+        let res = self.poll(sub).await;
+        let finished_at = OffsetDateTime::now_utc();
+        match res {
             Ok(outcome) => {
-                let next_due_at = next_due(now, sub.interval_secs);
+                let next_due_at = next_due(finished_at, sub.interval_secs);
                 self.store
                     .mark_ran(sub.id, Some(CURSOR_READY), next_due_at, 0, true)
                     .await?;
@@ -215,7 +214,26 @@ impl FeedScheduler {
             Err(PollError::Extract(ExtractError::AuthRequired(_))) => {
                 self.pause_for_login(sub).await
             }
-            Err(e) => self.fail(sub, now, &e).await,
+            Err(PollError::Enqueue(e)) => {
+                warn!(
+                    sub = %sub.id,
+                    extractor = %sub.extractor_id,
+                    error_kind = store_error_kind(&e),
+                    "job queue full; rescheduling subscription without counting failure"
+                );
+                let next_due_at = next_due(finished_at, 60);
+                self.store
+                    .mark_ran(
+                        sub.id,
+                        sub.cursor.as_deref(),
+                        next_due_at,
+                        sub.fail_count,
+                        true,
+                    )
+                    .await?;
+                Ok(())
+            }
+            Err(e) => self.fail(sub, finished_at, &e).await,
         }
     }
 
@@ -227,57 +245,55 @@ impl FeedScheduler {
             .by_id(&sub.extractor_id)
             .ok_or(PollError::NoExtractor)?;
         let entries = self.fetch(extractor.as_ref(), sub, url).await?;
+        if !self.store.subscription_exists(sub.id).await? {
+            return Ok(Poll::Pushed(0));
+        }
 
         // `cursor` is only set after the first successful poll.
         let first_run = sub.cursor.is_none();
-        let mut fresh = Vec::new();
+        let mut batch_keys = HashSet::new();
+        let mut unseen = Vec::new();
         for entry in entries {
-            if self.store.insert_if_new(sub.id, &entry.key).await? {
-                fresh.push(entry);
+            if batch_keys.insert(entry.key.clone())
+                && !self.store.is_seen(sub.id, &entry.key).await?
+            {
+                unseen.push(entry);
             }
         }
         if first_run {
-            return Ok(Poll::Initialized(fresh.len()));
+            for entry in &unseen {
+                self.store.insert_if_new(sub.id, &entry.key).await?;
+            }
+            return Ok(Poll::Initialized(unseen.len()));
         }
         // Entries arrive newest first; push the newest few, oldest of them first.
-        if fresh.len() > self.settings.push_limit {
+        let push_limit = self.settings.push_limit.max(1);
+        if unseen.len() > push_limit {
             debug!(
                 sub = %sub.id,
                 extractor = %sub.extractor_id,
-                skipped = fresh.len() - self.settings.push_limit,
+                skipped = unseen.len() - push_limit,
                 "subscription push limit reached"
             );
+            let overflow = unseen.split_off(push_limit);
+            for entry in overflow {
+                self.store.insert_if_new(sub.id, &entry.key).await?;
+            }
         }
-        fresh.truncate(self.settings.push_limit);
-        fresh.reverse();
-        for (pushed, entry) in fresh.iter().enumerate() {
-            let enqueued = self
-                .queue
+        unseen.reverse();
+        for entry in &unseen {
+            self.queue
                 .enqueue_url(
                     sub.chat_id,
                     sub.user_id,
                     entry.url.clone(),
                     sub.raw_args.clone(),
                 )
-                .await;
-            if let Err(e) = enqueued {
-                // Queue full or store error: un-see what was not pushed so the
-                // next poll retries it instead of skipping it for good.
-                debug!(
-                    sub = %sub.id,
-                    extractor = %sub.extractor_id,
-                    queued = pushed,
-                    pending = fresh.len() - pushed,
-                    error_kind = store_error_kind(&e),
-                    "subscription enqueue interrupted"
-                );
-                for rest in &fresh[pushed..] {
-                    self.store.forget_seen(sub.id, &rest.key).await?;
-                }
-                return Err(PollError::Enqueue(e));
-            }
+                .await
+                .map_err(PollError::Enqueue)?;
+            self.store.insert_if_new(sub.id, &entry.key).await?;
         }
-        Ok(Poll::Pushed(fresh.len()))
+        Ok(Poll::Pushed(unseen.len()))
     }
 
     async fn fetch(
@@ -345,7 +361,7 @@ impl FeedScheduler {
         now: OffsetDateTime,
         err: &PollError,
     ) -> Result<(), StoreError> {
-        let fail_count = sub.fail_count + 1;
+        let fail_count = sub.fail_count.saturating_add(1);
         let enabled = fail_count < self.settings.max_fail_count;
         let backoff = sub
             .interval_secs
@@ -391,51 +407,88 @@ impl FeedScheduler {
         Ok(())
     }
 
-    async fn check_credentials(&self) -> Result<(), StoreError> {
-        let before = OffsetDateTime::now_utc()
-            - TimeDuration::seconds(
-                i64::try_from(self.settings.credential_check_interval.as_secs())
-                    .unwrap_or(i64::MAX),
-            );
+    async fn check_credentials(&self, cancel: &CancellationToken) -> Result<(), StoreError> {
+        let before = sub_duration_clamped(
+            OffsetDateTime::now_utc(),
+            self.settings.credential_check_interval,
+        );
         let due = self.store.due_for_check(before).await?;
         if !due.is_empty() {
             debug!(credentials = due.len(), "checking due credentials");
         }
         for (meta, cred) in due {
+            if cancel.is_cancelled() {
+                break;
+            }
             let Some(extractor) = self.extractors.by_id(&meta.extractor_id) else {
                 continue;
             };
             let Some(auth) = extractor.auth() else {
                 continue;
             };
-            let (status, refreshed) = match AuthProvider::check(auth, &cred).await {
-                Ok(status) if status.needs_login() => {
-                    match AuthProvider::refresh(auth, &cred).await {
-                        Ok(Some(fresh)) => (CredentialStatus::Valid, Some(fresh)),
+            let check_res =
+                tokio::time::timeout(self.settings.poll_timeout, AuthProvider::check(auth, &cred))
+                    .await;
+            let (status, refreshed) = match check_res {
+                Ok(Ok(status)) if status.needs_login() => {
+                    match tokio::time::timeout(
+                        self.settings.poll_timeout,
+                        AuthProvider::refresh(auth, &cred),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(fresh))) => (CredentialStatus::Valid, Some(fresh)),
                         _ => (status, None),
                     }
                 }
                 // Unknown is inconclusive (network, upstream error): keep the
                 // stored status and try again after the next interval.
-                Ok(CredentialStatus::Unknown) => (meta.status, None),
-                Ok(status) => (status, None),
-                Err(_) => {
+                Ok(Ok(CredentialStatus::Unknown)) => (meta.status, None),
+                Ok(Ok(status)) => (status, None),
+                Ok(Err(_)) => {
                     warn!(
                         extractor = extractor.id(),
                         "credential check failed; preserving previous status"
                     );
                     (meta.status, None)
                 }
+                Err(_) => {
+                    warn!(
+                        extractor = extractor.id(),
+                        "credential check timed out; preserving previous status"
+                    );
+                    (meta.status, None)
+                }
             };
-            self.store
+            let updated = match self
+                .store
                 .update_status(
                     &meta.extractor_id,
                     meta.scope,
                     meta.scope_id,
+                    Some(meta.id),
                     status,
                     refreshed.as_ref(),
                 )
-                .await?;
+                .await
+            {
+                Ok(updated) => updated,
+                Err(e) => {
+                    warn!(
+                        extractor = extractor.id(),
+                        error_kind = store_error_kind(&e),
+                        "failed to store credential check status"
+                    );
+                    continue;
+                }
+            };
+            if !updated {
+                debug!(
+                    extractor = extractor.id(),
+                    "credential changed concurrently; skipping status update"
+                );
+                continue;
+            }
             if status != meta.status || refreshed.is_some() {
                 debug!(
                     extractor = extractor.id(),
@@ -443,6 +496,16 @@ impl FeedScheduler {
                     refreshed = refreshed.is_some(),
                     "updated credential status"
                 );
+            }
+            if refreshed.is_some() {
+                let _ = self
+                    .store
+                    .resume_after_login(
+                        &meta.extractor_id,
+                        (meta.scope == Scope::User).then_some(meta.scope_id),
+                        OffsetDateTime::now_utc(),
+                    )
+                    .await;
             }
             if status.needs_login() {
                 self.notify_invalid(&meta).await;
@@ -480,14 +543,8 @@ impl FeedScheduler {
     }
 
     async fn prune_jobs(&self) {
-        let retention = TimeDuration::seconds(
-            i64::try_from(self.settings.job_retention.as_secs()).unwrap_or(i64::MAX),
-        );
-        match self
-            .store
-            .prune_finished(OffsetDateTime::now_utc() - retention)
-            .await
-        {
+        let cutoff = sub_duration_clamped(OffsetDateTime::now_utc(), self.settings.job_retention);
+        match self.store.prune_finished(cutoff).await {
             Ok(0) => {}
             Ok(n) => info!(deleted = n, "pruned finished jobs"),
             Err(e) => warn!(error_kind = store_error_kind(&e), "prune jobs failed"),
@@ -495,16 +552,26 @@ impl FeedScheduler {
     }
 }
 
+fn sub_duration_clamped(now: OffsetDateTime, d: Duration) -> OffsetDateTime {
+    const MAX_SECS: u64 = 100 * 365 * 86_400;
+    let secs = d.as_secs().min(MAX_SECS) as i64;
+    now.checked_sub(TimeDuration::seconds(secs))
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
 fn next_due(now: OffsetDateTime, secs: i64) -> OffsetDateTime {
-    now + TimeDuration::seconds(secs.max(60))
+    const MAX_INTERVAL_SECS: i64 = 30 * 86_400;
+    let clamped = secs.clamp(60, MAX_INTERVAL_SECS);
+    now.checked_add(TimeDuration::seconds(clamped))
+        .unwrap_or(now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use feedbot_core::{
-        HttpClient, HttpRequest, HttpResponse, MediaError, PublishError, SubscriptionRepo, Ytdlp,
-        YtdlpSpec,
+        HttpClient, HttpRequest, HttpResponse, MediaError, PublishError, SeenRepo,
+        SubscriptionRepo, Ytdlp, YtdlpSpec,
     };
     use feedbot_store::SqliteStore;
     use serde_json::Value;
@@ -768,12 +835,25 @@ mod tests {
         *h.queue.capacity.lock().unwrap() = 1;
         h.tick().await;
         assert_eq!(h.pushed(), ["2"]);
-        assert_eq!(h.state().await.fail_count, 1);
+        let state = h.state().await;
+        assert_eq!(state.fail_count, 0);
+        assert!(state.enabled);
 
         *h.queue.capacity.lock().unwrap() = usize::MAX;
         h.tick().await;
         assert_eq!(h.pushed(), ["2", "3"]);
         assert_eq!(h.state().await.fail_count, 0);
+    }
+
+    #[tokio::test]
+    async fn deleted_subscription_skips_push_and_seen() {
+        let h = Harness::new(10, 8).await;
+        let sub = h.state().await;
+        assert!(h.store.delete_subscription(sub.id, CHAT).await.unwrap());
+        h.set_source(Source::Entries(vec![5, 4]));
+        h.scheduler.poll_and_record(&sub).await.unwrap();
+        assert!(h.pushed().is_empty());
+        assert!(!h.store.is_seen(sub.id, "5").await.unwrap());
     }
 
     #[tokio::test]

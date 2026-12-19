@@ -12,9 +12,9 @@ use feedbot_core::repo::{
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::path::Path;
-use std::str::FromStr;
 use std::time::Duration;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -47,11 +47,13 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     pub async fn connect(path: &Path, master_key_hex: &str) -> Result<Self, StoreError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             tokio::fs::create_dir_all(parent).await.db()?;
         }
-        let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
-            .db()?
+        let options = SqliteConnectOptions::new()
+            .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5))
@@ -185,7 +187,7 @@ impl SqliteStore {
         user_id: Option<i64>,
     ) -> Result<Vec<StoredCredentialMeta>, StoreError> {
         let rows = sqlx::query(
-            "SELECT extractor_id, scope, scope_id, method, expires_at, status FROM credentials
+            "SELECT id, extractor_id, scope, scope_id, method, expires_at, status FROM credentials
              WHERE scope = 'global' OR (scope = 'user' AND scope_id = ?)",
         )
         .bind(user_id)
@@ -198,6 +200,7 @@ impl SqliteStore {
     fn meta_from_row(row: &SqliteRow) -> Result<StoredCredentialMeta, StoreError> {
         let expires: Option<String> = col(row, "expires_at")?;
         Ok(StoredCredentialMeta {
+            id: Self::uuid(row, "id")?,
             extractor_id: col(row, "extractor_id")?,
             scope: Self::parse_scope(&col::<String>(row, "scope")?)?,
             scope_id: col(row, "scope_id")?,
@@ -327,6 +330,14 @@ impl MediaCacheRepo for SqliteStore {
             return Ok(());
         }
         let mut tx = self.pool.begin().await.db()?;
+        let keys: HashSet<&str> = entries.iter().map(|e| e.source_key.as_str()).collect();
+        for key in keys {
+            sqlx::query("DELETE FROM media_cache WHERE source_key = ?")
+                .bind(key)
+                .execute(&mut *tx)
+                .await
+                .db()?;
+        }
         let now = Self::now();
         for entry in entries {
             sqlx::query(
@@ -336,7 +347,8 @@ impl MediaCacheRepo for SqliteStore {
                     file_id = excluded.file_id,
                     file_unique_id = excluded.file_unique_id,
                     kind = excluded.kind,
-                    size = excluded.size",
+                    size = excluded.size,
+                    created_at = excluded.created_at",
             )
             .bind(&entry.source_key)
             .bind(entry.idx)
@@ -350,6 +362,15 @@ impl MediaCacheRepo for SqliteStore {
             .db()?;
         }
         tx.commit().await.db()?;
+        Ok(())
+    }
+
+    async fn delete_cache(&self, source_key: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM media_cache WHERE source_key = ?")
+            .bind(source_key)
+            .execute(&self.pool)
+            .await
+            .db()?;
         Ok(())
     }
 
@@ -464,7 +485,7 @@ impl SubscriptionRepo for SqliteStore {
     ) -> Result<u64, StoreError> {
         let res = sqlx::query(
             "UPDATE subscriptions SET needs_login = 0, next_due_at = ?
-             WHERE needs_login = 1 AND extractor_id = ? AND (? IS NULL OR user_id = ?)",
+             WHERE needs_login = 1 AND enabled = 1 AND extractor_id = ? AND (? IS NULL OR user_id = ?)",
         )
         .bind(Self::fmt_time(now))
         .bind(extractor_id)
@@ -504,10 +525,31 @@ impl SubscriptionRepo for SqliteStore {
         tx.commit().await.db()?;
         Ok(res.rows_affected() > 0)
     }
+
+    async fn subscription_exists(&self, id: Uuid) -> Result<bool, StoreError> {
+        let row = sqlx::query("SELECT 1 FROM subscriptions WHERE id = ? LIMIT 1")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .db()?;
+        Ok(row.is_some())
+    }
 }
 
 #[async_trait]
 impl SeenRepo for SqliteStore {
+    async fn is_seen(&self, subscription_id: Uuid, item_key: &str) -> Result<bool, StoreError> {
+        let row = sqlx::query(
+            "SELECT 1 FROM seen_items WHERE subscription_id = ? AND item_key = ? LIMIT 1",
+        )
+        .bind(subscription_id.to_string())
+        .bind(item_key)
+        .fetch_optional(&self.pool)
+        .await
+        .db()?;
+        Ok(row.is_some())
+    }
+
     async fn insert_if_new(
         &self,
         subscription_id: Uuid,
@@ -611,6 +653,7 @@ impl CredentialRepo for SqliteStore {
             "INSERT INTO credentials (id, extractor_id, scope, scope_id, method, nonce, ciphertext, expires_at, last_checked_at, status)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid')
              ON CONFLICT(extractor_id, scope, scope_id) DO UPDATE SET
+                id = excluded.id,
                 method = excluded.method,
                 nonce = excluded.nonce,
                 ciphertext = excluded.ciphertext,
@@ -714,41 +757,50 @@ impl CredentialRepo for SqliteStore {
         extractor_id: &str,
         scope: Scope,
         scope_id: i64,
+        expected_id: Option<Uuid>,
         status: CredentialStatus,
         credential: Option<&Credential>,
-    ) -> Result<(), StoreError> {
-        if let Some(credential) = credential {
+    ) -> Result<bool, StoreError> {
+        let expected_id = expected_id.map(|id| id.to_string());
+        let res = if let Some(credential) = credential {
             let aad = Self::credential_aad(extractor_id, scope, scope_id);
             let (nonce, ciphertext) = self.secrets.encrypt(&credential.payload, &aad)?;
             sqlx::query(
-                "UPDATE credentials SET status = ?, nonce = ?, ciphertext = ?, last_checked_at = ?
-                 WHERE extractor_id = ? AND scope = ? AND scope_id = ?",
+                "UPDATE credentials
+                 SET status = ?, method = ?, nonce = ?, ciphertext = ?, expires_at = ?, last_checked_at = ?
+                 WHERE extractor_id = ? AND scope = ? AND scope_id = ? AND (? IS NULL OR id = ?)",
             )
             .bind(status.as_str())
+            .bind(credential.method.to_string())
             .bind(nonce)
             .bind(ciphertext)
+            .bind(credential.expires_at.map(Self::fmt_time))
             .bind(Self::now())
             .bind(extractor_id)
             .bind(scope.as_str())
             .bind(scope_id)
+            .bind(&expected_id)
+            .bind(&expected_id)
             .execute(&self.pool)
             .await
-            .db()?;
+            .db()?
         } else {
             sqlx::query(
                 "UPDATE credentials SET status = ?, last_checked_at = ?
-                 WHERE extractor_id = ? AND scope = ? AND scope_id = ?",
+                 WHERE extractor_id = ? AND scope = ? AND scope_id = ? AND (? IS NULL OR id = ?)",
             )
             .bind(status.as_str())
             .bind(Self::now())
             .bind(extractor_id)
             .bind(scope.as_str())
             .bind(scope_id)
+            .bind(&expected_id)
+            .bind(&expected_id)
             .execute(&self.pool)
             .await
-            .db()?;
-        }
-        Ok(())
+            .db()?
+        };
+        Ok(res.rows_affected() > 0)
     }
 }
 
@@ -848,12 +900,111 @@ mod tests {
         let due = s.due_for_check(later).await.unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0.status, CredentialStatus::Valid);
-        s.update_status("pixiv", Scope::User, 7, CredentialStatus::Expired, None)
+        assert!(
+            s.update_status(
+                "pixiv",
+                Scope::User,
+                7,
+                Some(due[0].0.id),
+                CredentialStatus::Expired,
+                None
+            )
             .await
-            .unwrap();
+            .unwrap()
+        );
         assert!(s.due_for_check(later).await.unwrap().is_empty());
         let listed = s.list_for_user(7).await.unwrap();
         assert_eq!(listed[0].status, CredentialStatus::Expired);
+    }
+
+    #[tokio::test]
+    async fn media_cache_replaces_stale_indices_and_deletes() {
+        let (_dir, s) = store().await;
+        let entry = |idx: i32, file_id: &str| MediaCacheEntry {
+            source_key: "k1".into(),
+            idx,
+            file_id: file_id.into(),
+            file_unique_id: format!("u_{file_id}"),
+            kind: MediaKind::Photo,
+            size: 100,
+        };
+        s.put_many(&[entry(0, "a"), entry(1, "b"), entry(2, "c")])
+            .await
+            .unwrap();
+        assert_eq!(s.get_cache_all("k1").await.unwrap().len(), 3);
+
+        s.put_many(&[entry(0, "a2"), entry(1, "b2")]).await.unwrap();
+        let rows = s.get_cache_all("k1").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].file_id, "a2");
+        assert_eq!(rows[1].file_id, "b2");
+
+        s.delete_cache("k1").await.unwrap();
+        assert!(s.get_cache_all("k1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_status_respects_optimistic_lock_and_persists_refresh_metadata() {
+        let (_dir, s) = store().await;
+        s.save(Scope::User, 7, &cred("old")).await.unwrap();
+        let later = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let old_id = s.due_for_check(later).await.unwrap()[0].0.id;
+
+        // A concurrent /login rotates the row id; stale check must not overwrite it.
+        s.save(Scope::User, 7, &cred("new")).await.unwrap();
+        assert!(
+            !s.update_status(
+                "pixiv",
+                Scope::User,
+                7,
+                Some(old_id),
+                CredentialStatus::Invalid,
+                None
+            )
+            .await
+            .unwrap()
+        );
+        let listed = s.list_for_user(7).await.unwrap();
+        assert_eq!(listed[0].status, CredentialStatus::Valid);
+        assert_ne!(listed[0].id, old_id);
+
+        let new_exp = OffsetDateTime::now_utc() + time::Duration::days(7);
+        let refreshed = Credential {
+            extractor_id: "pixiv".into(),
+            method: AuthMethod::Token,
+            payload: b"refreshed".to_vec(),
+            expires_at: Some(new_exp),
+        };
+        assert!(
+            s.update_status(
+                "pixiv",
+                Scope::User,
+                7,
+                Some(listed[0].id),
+                CredentialStatus::Valid,
+                Some(&refreshed),
+            )
+            .await
+            .unwrap()
+        );
+        let after = s.list_for_user(7).await.unwrap();
+        assert_eq!(after[0].method, AuthMethod::Token);
+        assert!(after[0].expires_at.is_some());
+        assert_eq!(
+            s.resolve("pixiv", 7).await.unwrap().unwrap().payload,
+            b"refreshed"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_after_login_skips_disabled_subscriptions() {
+        let (_dir, s) = store().await;
+        let now = OffsetDateTime::now_utc();
+        let mut disabled = subscription(7, "x");
+        disabled.enabled = false;
+        s.insert_subscription(&disabled).await.unwrap();
+        assert!(s.pause_for_login(disabled.id).await.unwrap());
+        assert_eq!(s.resume_after_login("x", Some(7), now).await.unwrap(), 0);
     }
 
     #[tokio::test]

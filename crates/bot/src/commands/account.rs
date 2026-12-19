@@ -226,6 +226,7 @@ mod tests {
             ("pixiv", Scope::Global, CredentialStatus::Unknown, 0),
         ]
         .map(|(id, scope, status, scope_id)| StoredCredentialMeta {
+            id: uuid::Uuid::new_v4(),
             extractor_id: id.into(),
             scope,
             scope_id,

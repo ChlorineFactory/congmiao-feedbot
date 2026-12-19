@@ -366,3 +366,44 @@ impl Scope {
         }
     }
 }
+
+/// Stable fingerprint of resolved media items for cache isolation.
+pub fn items_fingerprint(items: &[MediaItem]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    let feed_len = |h: &mut Sha256, bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    hasher.update((items.len() as u64).to_le_bytes());
+    for item in items {
+        feed_len(&mut hasher, item.id.as_bytes());
+        let kind = match item.kind {
+            MediaKind::Photo => b"photo".as_slice(),
+            MediaKind::Video => b"video",
+            MediaKind::Animation => b"animation",
+            MediaKind::Audio => b"audio",
+            MediaKind::Document => b"document",
+        };
+        feed_len(&mut hasher, kind);
+        feed_len(
+            &mut hasher,
+            item.filename.as_deref().unwrap_or("").as_bytes(),
+        );
+        match &item.source {
+            MediaSource::Direct { .. } => feed_len(&mut hasher, b"direct"),
+            MediaSource::Streams { .. } => feed_len(&mut hasher, b"streams"),
+            MediaSource::UgoiraZip { .. } => feed_len(&mut hasher, b"ugoira"),
+            MediaSource::YtDlp {
+                audio_only,
+                max_height,
+                ..
+            } => {
+                let tag = format!("ytdlp:{audio_only}:{max_height:?}");
+                feed_len(&mut hasher, tag.as_bytes());
+            }
+        }
+    }
+    hex::encode(hasher.finalize())[..16].to_string()
+}

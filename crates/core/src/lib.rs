@@ -15,7 +15,7 @@ pub use auth::{
 pub use extract::{
     Engagement, ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, ExtractorLookup,
     FeedEntry, HttpClient, HttpMethod, HttpRequest, HttpResponse, MediaItem, MediaKind,
-    MediaSource, RequesterInfo, Scope, SiteMeta, UgoiraFrame,
+    MediaSource, RequesterInfo, Scope, SiteMeta, UgoiraFrame, items_fingerprint,
 };
 pub use job::{Job, JobState, MediaCacheEntry, PublishError, Publisher, Subscription, WorkEnqueue};
 pub use media::{
