@@ -5,8 +5,7 @@ use feedbot_core::Extractor;
 use std::sync::Arc;
 use url::Url;
 
-const TRACKING_PREFIXES: &[&str] = &[
-    "utm_",
+const TRACKING_EXACT: &[&str] = &[
     "spm",
     "from",
     "share",
@@ -17,6 +16,8 @@ const TRACKING_PREFIXES: &[&str] = &[
     "gclid",
     "si",
 ];
+
+const TRACKING_PREFIXES: &[&str] = &["utm_", "spm_", "share_", "from_"];
 
 /// Use [`crate::ExtractorRegistry::canonicalize`]; this takes the extractors
 /// so sites keep their own host rules.
@@ -33,16 +34,23 @@ pub(crate) fn canonicalize(url: &Url, extractors: &[Arc<dyn Extractor>]) -> Url 
 }
 
 fn strip_tracking(url: &mut Url) {
+    let mut removed = false;
     let pairs: Vec<(String, String)> = url
         .query_pairs()
         .filter(|(k, _)| {
             let key = k.to_ascii_lowercase();
-            !TRACKING_PREFIXES
-                .iter()
-                .any(|p| key == *p || key.starts_with(p))
+            let drop = TRACKING_EXACT.contains(&key.as_str())
+                || TRACKING_PREFIXES.iter().any(|p| key.starts_with(p));
+            if drop {
+                removed = true;
+            }
+            !drop
         })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
+    if !removed {
+        return;
+    }
     if pairs.is_empty() {
         url.set_query(None);
     } else {
@@ -92,5 +100,26 @@ mod tests {
         assert_eq!(pairs(&c), [p("q", "a&b"), p("z", "1")]);
         let plus = canonicalize(&Url::parse("https://example.com/a?q=a+b").unwrap(), &[]);
         assert_eq!(pairs(&plus), [p("q", "a b")]);
+    }
+
+    #[test]
+    fn preserves_non_tracking_params_with_similar_prefixes() {
+        let c = canonicalize(
+            &Url::parse(
+                "https://example.com/a?sid=1&sig=2&size=3&refresh=4&fromtime=5&si=x&utm_source=u&spm_id_from=s&share_source=c&ref=r&from=f&from_sp=1",
+            )
+            .unwrap(),
+            &[],
+        );
+        assert_eq!(
+            pairs(&c),
+            [
+                p("sid", "1"),
+                p("sig", "2"),
+                p("size", "3"),
+                p("refresh", "4"),
+                p("fromtime", "5"),
+            ]
+        );
     }
 }

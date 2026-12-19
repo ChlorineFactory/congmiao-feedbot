@@ -1,5 +1,5 @@
 use feedbot_core::{Extractor, ExtractorLookup, HttpClient, Ytdlp};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use url::Url;
 
@@ -14,6 +14,8 @@ use crate::normalize;
 
 /// Minimum Jaro-Winkler similarity for a fuzzy platform-name match.
 const FUZZY_THRESHOLD: f64 = 0.85;
+/// Lower threshold for "did you mean ...?" hints on unknown platform errors.
+const SUGGEST_THRESHOLD: f64 = 0.72;
 
 /// Shared dependencies injected into every site extractor and auth provider.
 #[derive(Clone)]
@@ -30,7 +32,7 @@ pub struct ExtractorSites {
 
 pub struct ExtractorRegistry {
     extractors: Vec<Arc<dyn Extractor>>,
-    alias_index: HashMap<String, usize>,
+    alias_index: BTreeMap<String, usize>,
 }
 
 impl ExtractorRegistry {
@@ -60,7 +62,7 @@ impl ExtractorRegistry {
             Arc::new(NeteaseExtractor::new(sites.netease, sites.http)),
         ];
         extractors.sort_by_key(|e| std::cmp::Reverse(e.priority()));
-        let mut alias_index = HashMap::new();
+        let mut alias_index = BTreeMap::new();
         for (idx, extractor) in extractors.iter().enumerate() {
             alias_index.insert(extractor.id().to_ascii_lowercase(), idx);
             for alias in extractor.aliases() {
@@ -81,16 +83,30 @@ impl ExtractorRegistry {
         if let Some(idx) = self.alias_index.get(&key) {
             return self.extractors.get(*idx).cloned();
         }
-        self.alias_index
-            .iter()
-            .map(|(alias, idx)| (strsim::jaro_winkler(&key, alias), *idx))
-            .filter(|(score, _)| *score >= FUZZY_THRESHOLD)
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, idx)| self.extractors[idx].clone())
+        self.fuzzy_match(&key, FUZZY_THRESHOLD, 3)
+            .map(|idx| self.extractors[idx].clone())
     }
 
     pub fn suggest_name(&self, name: &str) -> Option<String> {
-        self.resolve_name(name).map(|e| e.id().to_string())
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.fuzzy_match(&key, SUGGEST_THRESHOLD, 2)
+            .map(|idx| self.extractors[idx].id().to_string())
+    }
+
+    fn fuzzy_match(&self, key: &str, threshold: f64, min_key_len: usize) -> Option<usize> {
+        if key.chars().count() < min_key_len {
+            return None;
+        }
+        self.alias_index
+            .iter()
+            .filter(|(alias, _)| alias.chars().count() >= 3)
+            .map(|(alias, idx)| (strsim::jaro_winkler(key, alias), *idx))
+            .filter(|(score, _)| *score >= threshold)
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+            .map(|(_, idx)| idx)
     }
 
     /// Canonical form of `url`: lowercase host, the owning site's
@@ -101,6 +117,9 @@ impl ExtractorRegistry {
     }
 
     pub fn match_url(&self, url: &Url) -> Option<Arc<dyn Extractor>> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
         let canonical = self.canonicalize(url);
         self.extractors
             .iter()
@@ -110,6 +129,9 @@ impl ExtractorRegistry {
 
     /// Extractor that can poll `url` as a subscription source.
     pub fn match_feed(&self, url: &Url) -> Option<Arc<dyn Extractor>> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
         let canonical = self.canonicalize(url);
         self.extractors
             .iter()
@@ -219,6 +241,26 @@ mod tests {
                 .match_feed(&Url::parse("https://m.bilibili.com/space/1").unwrap())
                 .map(|e| e.id()),
             Some("bilibili")
+        );
+    }
+
+    #[test]
+    fn short_alias_fuzzy_false_positives_are_blocked_and_suggestions_work() {
+        let registry = ExtractorRegistry::builtin();
+        for bad in ["xt", "two", "p", "y", "b"] {
+            assert!(registry.resolve_name(bad).is_none(), "matched {bad}");
+        }
+        assert_eq!(registry.resolve_name("pixxx").map(|e| e.id()), None);
+        assert_eq!(registry.suggest_name("pixxx").as_deref(), Some("pixiv"));
+        assert!(
+            registry
+                .match_url(&Url::parse("ftp://pixiv.net/artworks/1").unwrap())
+                .is_none()
+        );
+        assert!(
+            registry
+                .match_feed(&Url::parse("file://x.com/jack").unwrap())
+                .is_none()
         );
     }
 }

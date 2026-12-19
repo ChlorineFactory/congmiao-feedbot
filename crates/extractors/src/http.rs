@@ -3,6 +3,8 @@ use http::HeaderMap;
 use reqwest::redirect::Policy;
 use std::time::Duration;
 
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Shared HTTP client for extractors and auth providers.
 ///
 /// There is deliberately no cookie store: credentials are per user and are
@@ -57,18 +59,32 @@ impl HttpClient for ReqwestClient {
             .headers(req.headers)
             .send()
             .await
-            .map_err(|e| ExtractError::Network(e.to_string()))?;
+            .map_err(|e| ExtractError::Network(e.without_url().to_string()))?;
         let status = response.status().as_u16();
         let final_url = response.url().clone();
         let headers: HeaderMap = response.headers().clone();
-        let body = response
-            .bytes()
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(ExtractError::Failed("响应体积过大".into()));
+        }
+        let mut response = response;
+        let mut buf = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| ExtractError::Network(e.to_string()))?;
+            .map_err(|e| ExtractError::Network(e.without_url().to_string()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(ExtractError::Failed("响应体积过大".into()));
+            }
+            buf.extend_from_slice(&chunk);
+        }
         Ok(HttpResponse {
             status,
             headers,
-            body,
+            body: buf.into(),
             final_url,
         })
     }

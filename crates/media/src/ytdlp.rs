@@ -30,6 +30,7 @@ pub struct YtdlpCli {
     download_timeout: Duration,
     /// `RUNTIME[:PATH]` for `--js-runtimes`; `None` keeps yt-dlp's default (Deno).
     js_runtime: Option<String>,
+    max_download_bytes: Option<u64>,
 }
 
 impl YtdlpCli {
@@ -38,6 +39,7 @@ impl YtdlpCli {
             bin: bin.into(),
             download_timeout: DEFAULT_DOWNLOAD_TIMEOUT,
             js_runtime: None,
+            max_download_bytes: None,
         }
     }
 
@@ -68,6 +70,45 @@ impl YtdlpCli {
             self.download_timeout = timeout;
         }
         self
+    }
+
+    pub fn with_max_download_bytes(mut self, bytes: u64) -> Self {
+        if bytes > 0 {
+            self.max_download_bytes = Some(bytes);
+        }
+        self
+    }
+
+    fn download_args(
+        &self,
+        url: &Url,
+        tmpl_s: &str,
+        spec: &YtdlpSpec,
+        cookie_file: Option<&tempfile::TempPath>,
+    ) -> Result<Vec<String>, MediaError> {
+        let format = format_selector(spec);
+        let mut args = self.base_args();
+        args.extend([
+            "--no-playlist".into(),
+            "--no-progress".into(),
+            "--socket-timeout".into(),
+            "30".into(),
+            "-f".into(),
+            format,
+            "-o".into(),
+            tmpl_s.to_string(),
+        ]);
+        if let Some(max) = self.max_download_bytes {
+            args.extend(["--max-filesize".into(), max.to_string()]);
+        }
+        if spec.audio_only {
+            args.extend(["-x".into(), "--audio-format".into(), "m4a".into()]);
+        } else {
+            args.extend(["--merge-output-format".into(), "mp4".into()]);
+        }
+        args.extend(Self::cookie_args(cookie_file)?);
+        args.push(url.as_str().to_string());
+        Ok(args)
     }
 
     fn cookie_args(cookie_file: Option<&tempfile::TempPath>) -> Result<Vec<String>, MediaError> {
@@ -109,13 +150,41 @@ impl YtdlpCli {
     }
 }
 
+fn strip_httponly_prefix(line: &str) -> (&str, bool) {
+    const PREFIX: &str = "#httponly_";
+    if line
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+    {
+        (&line[PREFIX.len()..], true)
+    } else {
+        (line, false)
+    }
+}
+
+fn strip_cookie_prefix(part: &str) -> &str {
+    const PREFIX: &str = "cookie:";
+    let trimmed = part.trim();
+    if trimmed
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+    {
+        trimmed[PREFIX.len()..].trim()
+    } else {
+        trimmed
+    }
+}
+
 pub fn looks_like_netscape(raw: &str) -> bool {
     let trimmed = raw.trim_start();
     trimmed.starts_with("# Netscape")
         || trimmed.starts_with("# HTTP Cookie File")
         || trimmed.lines().any(|line| {
             let line = line.trim();
-            !line.is_empty() && !line.starts_with('#') && line.matches('\t').count() >= 6
+            let (rest, is_httponly) = strip_httponly_prefix(line);
+            !line.is_empty()
+                && (is_httponly || !line.starts_with('#'))
+                && rest.matches('\t').count() >= 6
         })
 }
 
@@ -132,7 +201,7 @@ pub fn cookies_to_netscape(raw: &str) -> String {
     }
     let mut body = String::from("# Netscape HTTP Cookie File\n");
     for part in trimmed.split([';', '\n', '\r']) {
-        let part = part.trim().trim_start_matches("Cookie:").trim();
+        let part = strip_cookie_prefix(part);
         if part.is_empty() {
             continue;
         }
@@ -141,17 +210,23 @@ pub fn cookies_to_netscape(raw: &str) -> String {
         };
         let name = name.trim();
         let value = value.trim();
-        if name.is_empty() || value.is_empty() {
+        if name.is_empty()
+            || value.is_empty()
+            || name.contains(['\t', '\r', '\n', '\0'])
+            || value.contains(['\t', '\r', '\n', '\0'])
+        {
             continue;
         }
-        let domain = if GOOGLE_COOKIE_NAMES.contains(&name) {
-            ".google.com"
-        } else {
-            ".youtube.com"
-        };
         let secure = name.starts_with("__Secure-") || name == "LOGIN_INFO";
         let flag = if secure { "TRUE" } else { "FALSE" };
-        body.push_str(&format!("{domain}\tTRUE\t/\t{flag}\t0\t{name}\t{value}\n"));
+        body.push_str(&format!(
+            ".youtube.com\tTRUE\t/\t{flag}\t0\t{name}\t{value}\n"
+        ));
+        if GOOGLE_COOKIE_NAMES.contains(&name) {
+            body.push_str(&format!(
+                ".google.com\tTRUE\t/\t{flag}\t0\t{name}\t{value}\n"
+            ));
+        }
     }
     body
 }
@@ -251,24 +326,8 @@ impl Ytdlp for YtdlpCli {
             .to_str()
             .ok_or_else(|| MediaError::Io("下载路径无效".into()))?
             .to_string();
-        let format = format_selector(spec);
-        let mut args = self.base_args();
-        args.extend([
-            "--no-playlist".into(),
-            "--newline".into(),
-            "-f".into(),
-            format,
-            "-o".into(),
-            tmpl_s,
-        ]);
-        if spec.audio_only {
-            args.extend(["-x".into(), "--audio-format".into(), "m4a".into()]);
-        } else {
-            args.extend(["--merge-output-format".into(), "mp4".into()]);
-        }
-        args.extend(Self::cookie_args(cookie_file.as_ref())?);
-        args.push(url.as_str().to_string());
-        self.run(&args, self.download_timeout).await?;
+        let args = self.download_args(url, &tmpl_s, spec, cookie_file.as_ref())?;
+        let stdout = self.run(&args, self.download_timeout).await?;
         drop(cookie_file);
         if dest.exists() {
             return Ok(());
@@ -283,6 +342,9 @@ impl Ytdlp for YtdlpCli {
                     .is_some_and(|s| s == stem)
             });
         let Some(found) = found else {
+            if stdout.to_ascii_lowercase().contains("max-filesize") {
+                return Err(MediaError::Ytdlp("文件超过下载体积上限".into()));
+            }
             return Err(MediaError::Ytdlp("yt-dlp 未写出文件".into()));
         };
         if found != dest {
@@ -380,5 +442,39 @@ mod tests {
         assert!(looks_like_netscape(
             "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n"
         ));
+    }
+
+    #[test]
+    fn download_args_include_max_filesize_and_no_progress() {
+        let cli = YtdlpCli::new("yt-dlp").with_max_download_bytes(2_147_483_648);
+        let spec = YtdlpSpec {
+            audio_only: false,
+            max_height: Some(720),
+            cookies: None,
+            max_bytes: Some(50_000_000),
+        };
+        let url = Url::parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
+        let args = cli
+            .download_args(&url, "/tmp/out.%(ext)s", &spec, None)
+            .unwrap();
+        assert!(!args.iter().any(|a| a == "--newline"));
+        assert!(args.iter().any(|a| a == "--no-progress"));
+        assert!(args.windows(2).any(|w| w == ["--socket-timeout", "30"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--max-filesize", "2147483648"])
+        );
+    }
+
+    #[test]
+    fn netscape_and_cookie_edge_cases() {
+        assert!(looks_like_netscape(
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tabc"
+        ));
+        let n = cookies_to_netscape("cookie: SID=abc; BAD=1\t2; LOGIN_INFO=xyz");
+        assert!(n.contains(".youtube.com\tTRUE\t/\tFALSE\t0\tSID\tabc"));
+        assert!(n.contains(".google.com\tTRUE\t/\tFALSE\t0\tSID\tabc"));
+        assert!(n.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\txyz"));
+        assert!(!n.contains("BAD"));
     }
 }

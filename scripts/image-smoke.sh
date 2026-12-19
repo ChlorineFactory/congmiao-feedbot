@@ -76,7 +76,7 @@ done
 printf "ffconcat version 1.0\nfile 000001.jpg\nduration 0.100\nfile 000002.jpg\nduration 0.250\nfile 000003.jpg\nduration 0.100\nfile 000003.jpg\n" > jpg.ffconcat
 printf "ffconcat version 1.0\nfile 000004.png\nduration 0.100\nfile 000004.png\nduration 0.100\nfile 000004.png\n" > png.ffconcat
 for l in jpg png; do
-  ok "ugoira $l frames" "$F -f concat -safe 0 -i $l.ffconcat -fps_mode vfr -c:v libx264 -preset veryfast -pix_fmt yuv420p -vf \"scale=trunc(iw/2)*2:trunc(ih/2)*2\" -an -movflags +faststart ugoira_$l.mp4"
+  ok "ugoira $l frames" "$F -f concat -i $l.ffconcat -fps_mode vfr -c:v libx264 -preset veryfast -pix_fmt yuv420p -vf \"scale=trunc(iw/2)*2:trunc(ih/2)*2\" -an -movflags +faststart ugoira_$l.mp4"
 done
 exit $failed
 '

@@ -66,7 +66,7 @@ RUN ./configure \
       --disable-doc --disable-debug --disable-ffplay \
       --enable-gpl --enable-libx264 --enable-libdav1d --enable-zlib \
       --enable-protocol=file,pipe \
-      --enable-demuxer=mov,matroska,flv,mpegts,mp3,aac,ogg,wav,concat,image2,image_jpeg_pipe,image_png_pipe,image_webp_pipe,gif,apng \
+      --enable-demuxer=mov,matroska,flv,mpegts,mp3,aac,flac,ogg,wav,concat,image2,image_jpeg_pipe,image_png_pipe,image_webp_pipe,gif,apng \
       --enable-muxer=mp4,mov,ipod,matroska,webm,adts,image2,mjpeg,null \
       --enable-decoder=h264,hevc,vp8,vp9,libdav1d,aac,aac_latm,mp3,mp3float,opus,vorbis,flac,pcm_s16le,mjpeg,png,webp,gif,apng \
       --enable-encoder=libx264,aac,mjpeg,png \
