@@ -202,10 +202,10 @@ impl AuthProvider for BilibiliAuth {
             .pointer("/data/isLogin")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if code == 0 && logged_in {
-            Ok(CredentialStatus::Valid)
-        } else {
-            Ok(CredentialStatus::Invalid)
+        match (code, logged_in) {
+            (0, true) => Ok(CredentialStatus::Valid),
+            (-101, _) | (0, false) => Ok(CredentialStatus::Invalid),
+            _ => Ok(CredentialStatus::Unknown),
         }
     }
 
@@ -242,12 +242,17 @@ pub(super) fn map_bili_code(code: i64, value: Value) -> Result<Value, ExtractErr
     if code == 0 {
         return Ok(value);
     }
-    let message = json_str(&value, "/message").unwrap_or("未知错误");
+    let message = json_str(&value, "/message")
+        .or_else(|| json_str(&value, "/msg"))
+        .unwrap_or("未知错误");
     Err(match code {
         -101 => ExtractError::AuthRequired("bilibili".into()),
-        -352 | 412 => ExtractError::Failed(format!(
+        -352 | -412 | 412 => ExtractError::Failed(format!(
             "Bilibili 风控校验失败（{message}），请稍后重试或使用 /login bili 更新登录状态"
         )),
+        -509 | -500 | -504 => {
+            ExtractError::Network(format!("Bilibili 服务繁忙（{code}: {message}）"))
+        }
         404 | 4101139 => ExtractError::Failed(format!("Bilibili: {message}")),
         _ => ExtractError::Failed(format!("Bilibili: {message}")),
     })
@@ -290,4 +295,46 @@ pub(super) fn cookie_has_value(cookie: &str, name: &str) -> bool {
     parse_cookie_pairs(cookie)
         .get(name)
         .is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feedbot_site_common::testing::FakeHttp;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn check_treats_temporary_risk_codes_as_unknown() {
+        let cred = Credential {
+            extractor_id: "bilibili".into(),
+            method: AuthMethod::QrCode,
+            payload: b"SESSDATA=abc".to_vec(),
+            expires_at: None,
+        };
+        let endpoints = BilibiliEndpoints::default();
+
+        let risk = Arc::new(FakeHttp::new().json(
+            "api.bilibili.com/x/web-interface/nav",
+            json!({ "code": -352, "message": "风控" }),
+        ));
+        assert_eq!(
+            BilibiliAuth::new(&endpoints, risk)
+                .check(&cred)
+                .await
+                .unwrap(),
+            CredentialStatus::Unknown
+        );
+
+        let expired = Arc::new(FakeHttp::new().json(
+            "api.bilibili.com/x/web-interface/nav",
+            json!({ "code": -101, "data": { "isLogin": false } }),
+        ));
+        assert_eq!(
+            BilibiliAuth::new(&endpoints, expired)
+                .check(&cred)
+                .await
+                .unwrap(),
+            CredentialStatus::Invalid
+        );
+    }
 }

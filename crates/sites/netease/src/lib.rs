@@ -7,12 +7,13 @@ use feedbot_core::auth::{
 };
 use feedbot_core::extract::{
     Engagement, ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, FeedEntry,
-    HttpClient, HttpRequest, HttpResponse, MediaItem, MediaKind, MediaSource,
+    HttpClient, HttpMethod, HttpRequest, HttpResponse, MediaItem, MediaKind, MediaSource,
 };
 use feedbot_core::options::{OptionDef, OptionDefault, OptionKind, OptionSpec, OptionValue};
 use feedbot_core::{Present, SiteMeta};
 use feedbot_site_common::render_qr_png;
 use http::HeaderMap;
+use http::header::{CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -21,7 +22,8 @@ use tracing::{debug, warn};
 use url::Url;
 
 use feedbot_site_common::{
-    credential_text, json_str, json_u64, media_filename_stem, parse_url, trim_slash,
+    credential_text, expand_redirects_safe, is_digits, json_str, json_u64, media_filename_stem,
+    parse_url, trim_slash,
 };
 
 /// Upper bound on track ids remembered per playlist/album subscription poll.
@@ -173,7 +175,18 @@ impl Extractor for NeteaseExtractor {
             .filter(|a| !a.is_empty())
             .or_else(|| root.pointer(fallback_ptr).and_then(Value::as_array))
             .ok_or_else(|| ExtractError::Failed("网易云响应缺少曲目列表".into()))?;
-        list.iter()
+        let has_at = ids_ptr == "/playlist/trackIds"
+            && list.iter().any(|track| json_u64(track, "/at").is_some());
+        let mut sorted: Vec<&Value> = list.iter().collect();
+        if has_at {
+            sorted.sort_by(|a, b| {
+                json_u64(b, "/at")
+                    .unwrap_or(0)
+                    .cmp(&json_u64(a, "/at").unwrap_or(0))
+            });
+        }
+        sorted
+            .into_iter()
             .filter_map(|track| json_u64(track, "/id"))
             .take(FEED_LIMIT)
             .map(|song| {
@@ -228,18 +241,27 @@ impl NeteaseExtractor {
             for (k, v) in params {
                 q.append_pair(k, v);
             }
-            if let Some(c) = cookie.filter(|s| !s.is_empty()) {
-                q.append_pair("cookie", c);
-            }
         }
-        let resp = fetch_sidecar(ctx.http.as_ref(), path, url)
+        let resp = fetch_sidecar(ctx.http.as_ref(), path, url, cookie)
             .await
             .map_err(map_extract_sidecar)?;
         if resp.status == 0 || resp.status >= 500 {
             return Err(sidecar_err());
         }
+        if resp.status == 401 {
+            return Err(ExtractError::AuthRequired("netease".into()));
+        }
+        if resp.status == 301 {
+            if let Ok(v) = parse_sidecar_json(&resp, path) {
+                require_login(&v, &Value::Null)?;
+            }
+            return Err(ExtractError::Failed("HTTP 301".into()));
+        }
+        if resp.status == 429 {
+            return Err(ExtractError::Network("HTTP 429".into()));
+        }
         if !(200..300).contains(&resp.status) {
-            return Err(ExtractError::Network(format!("HTTP {}", resp.status)));
+            return Err(ExtractError::Failed(format!("HTTP {}", resp.status)));
         }
         parse_sidecar_json(&resp, path).map_err(|e| ExtractError::Failed(e.to_string()))
     }
@@ -407,6 +429,16 @@ pub(crate) fn collection_from_api(
     tracks_ptr: &str,
     canonical: &str,
 ) -> Result<Extracted, ExtractError> {
+    if root
+        .get("code")
+        .and_then(Value::as_i64)
+        .is_some_and(|c| c != 200)
+    {
+        let msg = json_str(root, "/message")
+            .or_else(|| json_str(root, "/msg"))
+            .unwrap_or("网易云返回错误");
+        return Err(ExtractError::Failed(msg.into()));
+    }
     let tracks: Vec<String> = root
         .pointer(tracks_ptr)
         .and_then(Value::as_array)
@@ -481,7 +513,9 @@ fn song_filename(title: &str, id: &str, format: &str) -> String {
 fn require_login(a: &Value, b: &Value) -> Result<(), ExtractError> {
     for v in [a, b] {
         let code = v.get("code").and_then(Value::as_i64).unwrap_or(0);
-        let msg = json_str(v, "/message").unwrap_or("");
+        let msg = json_str(v, "/message")
+            .or_else(|| json_str(v, "/msg"))
+            .unwrap_or("");
         if code == 301
             || code == 401
             || msg.contains("登录")
@@ -494,44 +528,51 @@ fn require_login(a: &Value, b: &Value) -> Result<(), ExtractError> {
 }
 
 pub(crate) fn parse_kind_and_id(url: &Url) -> Option<(NeteaseKind, String)> {
-    let hay = format!(
-        "{}?{}#{}",
-        url.path(),
-        url.query().unwrap_or(""),
-        url.fragment().unwrap_or("")
-    );
-    let lower = hay.to_ascii_lowercase();
     let id = url
         .query_pairs()
         .find(|(k, _)| k == "id")
         .map(|(_, v)| v.into_owned())
+        .filter(|s| is_digits(s))
         .or_else(|| fragment_id(url.fragment().unwrap_or("")))
         .or_else(|| path_id(url.path()))?;
-    let kind = if lower.contains("playlist") {
-        NeteaseKind::Playlist
-    } else if lower.contains("album") {
-        NeteaseKind::Album
-    } else if lower.contains("/mv") || lower.contains("m=mv") || lower.contains("#/mv") {
-        NeteaseKind::Mv
-    } else {
-        NeteaseKind::Song
+    let frag_route = url
+        .fragment()
+        .map(|f| f.split('?').next().unwrap_or(""))
+        .filter(|r| !r.trim_matches('/').is_empty());
+    let kind = match frag_route {
+        Some(route) => route_kind(route)?,
+        None => route_kind(url.path())?,
     };
     Some((kind, id))
+}
+
+fn route_kind(route: &str) -> Option<NeteaseKind> {
+    let mut segs = route
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let first = segs.next()?;
+    let kind_seg = if first == "m" { segs.next()? } else { first };
+    match kind_seg.as_str() {
+        "song" => Some(NeteaseKind::Song),
+        "album" => Some(NeteaseKind::Album),
+        "playlist" => Some(NeteaseKind::Playlist),
+        "mv" => Some(NeteaseKind::Mv),
+        _ => None,
+    }
 }
 
 fn fragment_id(fragment: &str) -> Option<String> {
     fragment
         .split(['?', '&'])
         .find_map(|part| part.strip_prefix("id=").map(str::to_string))
-        .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+        .filter(|s| is_digits(s))
 }
 
 fn path_id(path: &str) -> Option<String> {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     for pair in segs.windows(2) {
-        if matches!(pair[0], "song" | "album" | "playlist" | "mv")
-            && pair[1].chars().all(|c| c.is_ascii_digit())
-        {
+        if matches!(pair[0], "song" | "album" | "playlist" | "mv") && is_digits(pair[1]) {
             return Some(pair[1].to_string());
         }
     }
@@ -546,14 +587,12 @@ fn is_netease_host(host: &str) -> bool {
 }
 
 async fn expand_netease(ctx: &ExtractCtx, url: &Url) -> Result<Url, ExtractError> {
+    if parse_kind_and_id(url).is_some() {
+        return Ok(url.clone());
+    }
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     if host == "y.music.163.com" || host == "163cn.tv" {
-        let resp = ctx
-            .http
-            .fetch(HttpRequest::get(url.clone(), HeaderMap::new()))
-            .await
-            .map_err(map_extract_sidecar)?;
-        Ok(resp.final_url)
+        expand_redirects_safe(ctx.http.as_ref(), url, HttpMethod::Get, 5).await
     } else {
         Ok(url.clone())
     }
@@ -567,14 +606,29 @@ fn sidecar_err() -> ExtractError {
     ExtractError::Failed("未连接网易云 API".into())
 }
 
-// Only the fixed route is logged. The request URL can contain credentials.
+// Only the fixed route is logged. The request URL and POST body can contain credentials.
 async fn fetch_sidecar(
     http: &dyn HttpClient,
     route: &'static str,
     url: Url,
+    cookie: Option<&str>,
 ) -> Result<HttpResponse, ExtractError> {
     let started = Instant::now();
-    let result = http.fetch(HttpRequest::get(url, HeaderMap::new())).await;
+    let req = match cookie.filter(|s| !s.is_empty()) {
+        Some(c) => {
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("cookie", c)
+                .finish();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-www-form-urlencoded"),
+            );
+            HttpRequest::post(url, headers, body)
+        }
+        None => HttpRequest::get(url, HeaderMap::new()),
+    };
+    let result = http.fetch(req).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     match &result {
         Ok(resp) => debug!(
@@ -601,16 +655,7 @@ fn parse_sidecar_json(resp: &HttpResponse, route: &'static str) -> serde_json::R
 
 fn map_extract_sidecar(err: ExtractError) -> ExtractError {
     match err {
-        ExtractError::Network(msg)
-            if msg.contains("Connection refused")
-                || msg.contains("connection refused")
-                || msg.contains("Connect")
-                || msg.contains("tcp connect error")
-                || msg.contains("timed out")
-                || msg.contains("error sending request") =>
-        {
-            sidecar_err()
-        }
+        ExtractError::Network(_) => sidecar_err(),
         other => other,
     }
 }
@@ -652,6 +697,15 @@ impl NeteaseAuth {
         path: &'static str,
         params: &[(&str, &str)],
     ) -> Result<HttpResponse, AuthError> {
+        self.sidecar_with_cookie(path, params, None).await
+    }
+
+    async fn sidecar_with_cookie(
+        &self,
+        path: &'static str,
+        params: &[(&str, &str)],
+        cookie: Option<&str>,
+    ) -> Result<HttpResponse, AuthError> {
         let mut url = Url::parse(&format!("{}{path}", self.api_base)).map_err(|_| {
             debug!(route = path, "Invalid NetEase sidecar endpoint");
             AuthError::Failed("未连接网易云 API".into())
@@ -659,7 +713,7 @@ impl NeteaseAuth {
         url.query_pairs_mut()
             .extend_pairs(params)
             .append_pair("timestamp", &timestamp_ms());
-        fetch_sidecar(self.http.as_ref(), path, url)
+        fetch_sidecar(self.http.as_ref(), path, url, cookie)
             .await
             .map_err(map_auth_sidecar)
     }
@@ -831,9 +885,17 @@ impl AuthProvider for NeteaseAuth {
         if cookie.is_empty() {
             return Ok(CredentialStatus::Invalid);
         }
-        let resp = self.sidecar("/login/status", &[("cookie", cookie)]).await?;
-        if resp.status >= 500 {
+        let resp = self
+            .sidecar_with_cookie("/login/status", &[], Some(cookie))
+            .await?;
+        if resp.status == 0 || resp.status >= 500 {
             return Err(AuthError::Failed("未连接网易云 API".into()));
+        }
+        if matches!(resp.status, 301 | 401) {
+            return Ok(CredentialStatus::Invalid);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Ok(CredentialStatus::Unknown);
         }
         let root = parse_sidecar_json(&resp, "/login/status")
             .map_err(|e| AuthError::Failed(e.to_string()))?;
@@ -842,13 +904,16 @@ impl AuthProvider for NeteaseAuth {
             .or_else(|| root.get("code"))
             .and_then(Value::as_i64)
             .unwrap_or(-1);
-        let valid = code == 200 || root.pointer("/data/profile").is_some();
-        debug!(code, valid, "NetEase credential status checked");
-        if valid {
-            Ok(CredentialStatus::Valid)
+        let has_profile = root.pointer("/data/profile").is_some_and(Value::is_object);
+        let status = if code == 200 && has_profile {
+            CredentialStatus::Valid
+        } else if code == 200 || code == 301 {
+            CredentialStatus::Invalid
         } else {
-            Ok(CredentialStatus::Invalid)
-        }
+            CredentialStatus::Unknown
+        };
+        debug!(code, ?status, "NetEase credential status checked");
+        Ok(status)
     }
 
     async fn refresh(&self, _credential: &Credential) -> Result<Option<Credential>, AuthError> {
@@ -1004,12 +1069,58 @@ mod tests {
             assert_eq!(extracted.items[0].filename.as_deref(), Some("歌.flac"));
             assert_eq!(
                 query(&http, "/song/url/v1"),
-                [
-                    pair("id", "65"),
-                    pair("level", "standard"),
-                    pair("cookie", "MUSIC_U=u")
-                ]
+                [pair("id", "65"), pair("level", "standard")]
             );
+            let sent = http.last(&route("/song/url/v1"));
+            assert!(matches!(sent.method, HttpMethod::Post));
+            assert_eq!(
+                sent.headers[CONTENT_TYPE],
+                "application/x-www-form-urlencoded"
+            );
+            let form: Vec<(String, String)> = url::form_urlencoded::parse(&sent.body)
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(form, [pair("cookie", "MUSIC_U=u")]);
+        }
+
+        #[tokio::test]
+        async fn check_distinguishes_logged_in_and_logged_out() {
+            let cred = Credential {
+                extractor_id: "netease".into(),
+                method: AuthMethod::QrCode,
+                payload: b"MUSIC_U=u".to_vec(),
+                expires_at: None,
+            };
+
+            let logged_out = Arc::new(FakeHttp::new().json(
+                &route("/login/status"),
+                json!({ "data": { "code": 200, "account": null, "profile": null } }),
+            ));
+            let ext = NeteaseExtractor::new(Default::default(), logged_out.clone());
+            assert_eq!(
+                ext.auth().unwrap().check(&cred).await.unwrap(),
+                CredentialStatus::Invalid
+            );
+
+            let logged_in = Arc::new(FakeHttp::new().json(
+                &route("/login/status"),
+                json!({ "data": { "code": 200, "account": { "id": 1 }, "profile": { "userId": 1 } } }),
+            ));
+            let ext = NeteaseExtractor::new(Default::default(), logged_in.clone());
+            assert_eq!(
+                ext.auth().unwrap().check(&cred).await.unwrap(),
+                CredentialStatus::Valid
+            );
+            let sent = logged_in.last(&route("/login/status"));
+            assert!(matches!(sent.method, HttpMethod::Post));
+            assert!(
+                sent.url.query_pairs().all(|(k, _)| k != "cookie"),
+                "cookie must not appear in URL query"
+            );
+            let form: Vec<(String, String)> = url::form_urlencoded::parse(&sent.body)
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(form, [pair("cookie", "MUSIC_U=u")]);
         }
 
         #[tokio::test]
@@ -1090,6 +1201,95 @@ mod tests {
                 let got: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
                 assert_eq!(got, keys);
             }
+        }
+
+        #[test]
+        fn parse_kind_and_id_strictly_matches_routes_and_digits() {
+            assert_eq!(
+                parse_kind_and_id(&url("https://music.163.com/song?id=65&from=playlist")),
+                Some((NeteaseKind::Song, "65".into()))
+            );
+            assert_eq!(
+                parse_kind_and_id(&url("https://music.163.com/artist?id=1")),
+                None
+            );
+            assert_eq!(
+                parse_kind_and_id(&url("https://music.163.com/#/user/home?id=1")),
+                None
+            );
+            assert_eq!(
+                parse_kind_and_id(&url("https://music.163.com/song?id=")),
+                None
+            );
+        }
+
+        #[test]
+        fn collection_rejects_error_code() {
+            let err = collection_from_api(
+                "9",
+                &json!({ "code": 404, "message": "歌单不存在" }),
+                "/playlist/name",
+                "/playlist/coverImgUrl",
+                "/playlist/tracks",
+                "https://music.163.com/#/playlist?id=9",
+            )
+            .unwrap_err();
+            assert!(matches!(err, ExtractError::Failed(m) if m.contains("歌单不存在")));
+        }
+
+        #[tokio::test]
+        async fn playlist_feed_sorts_by_at_descending_when_present() {
+            let http = Arc::new(FakeHttp::new().json(
+                &route("/playlist/detail"),
+                json!({ "code": 200, "playlist": {
+                    "trackIds": [
+                        { "id": 10, "at": 100 },
+                        { "id": 30, "at": 300 },
+                        { "id": 20, "at": 200 }
+                    ]
+                } }),
+            ));
+            let ext = NeteaseExtractor::new(Default::default(), http.clone());
+            let req = request(
+                "netease",
+                "https://music.163.com/#/playlist?id=9",
+                OptionValues::new(),
+                None,
+            );
+            let entries = ext.feed(&http.ctx(), &req).await.unwrap();
+            let got: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+            assert_eq!(got, ["30", "20", "10"]);
+        }
+
+        #[tokio::test]
+        async fn sidecar_maps_401_429_and_400_distinctly() {
+            let req = request(
+                "netease",
+                "https://music.163.com/song?id=65",
+                OptionValues::new(),
+                None,
+            );
+
+            let http_401 = Arc::new(FakeHttp::new().status(&route("/song/detail"), 401, ""));
+            let err = NeteaseExtractor::new(Default::default(), http_401.clone())
+                .extract(&http_401.ctx(), &req)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ExtractError::AuthRequired(_)), "{err:?}");
+
+            let http_429 = Arc::new(FakeHttp::new().status(&route("/song/detail"), 429, ""));
+            let err = NeteaseExtractor::new(Default::default(), http_429.clone())
+                .extract(&http_429.ctx(), &req)
+                .await
+                .unwrap_err();
+            assert!(err.retryable(), "{err:?}");
+
+            let http_400 = Arc::new(FakeHttp::new().status(&route("/song/detail"), 400, ""));
+            let err = NeteaseExtractor::new(Default::default(), http_400.clone())
+                .extract(&http_400.ctx(), &req)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ExtractError::Failed(_)), "{err:?}");
         }
     }
 }

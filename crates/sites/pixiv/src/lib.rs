@@ -20,7 +20,7 @@ use std::sync::Arc;
 use url::Url;
 
 use feedbot_site_common::{
-    BROWSER_UA, credential_text, last_path_segment, rewrite_host, select_pages,
+    BROWSER_UA, credential_text, last_path_segment, rewrite_host, select_pages, strip_cookie_header,
 };
 
 const REFERER_PIXIV: &str = "https://www.pixiv.net/";
@@ -145,10 +145,11 @@ impl Extractor for PixivExtractor {
         let id = parse_illust_id(&req.url).ok_or(ExtractError::Unsupported)?;
         let cookie = cookie_from_req(req);
         let has_cred = cookie.is_some();
-        let headers = pixiv_headers(cookie.as_deref())?;
+        let api_headers = pixiv_headers(cookie.as_deref())?;
+        let media_headers = pixiv_headers(None)?;
 
         let detail_url = ajax_url(&format!("illust/{id}"))?;
-        let body: IllustBody = ajax_body(ctx, detail_url, headers.clone(), has_cred).await?;
+        let body: IllustBody = ajax_body(ctx, detail_url, api_headers.clone(), has_cred).await?;
 
         let title = body
             .illust_title
@@ -173,9 +174,19 @@ impl Extractor for PixivExtractor {
         };
 
         let items = if body.illust_type() == 2 {
-            vec![ugoira_item(ctx, id, headers, has_cred).await?]
+            vec![ugoira_item(ctx, id, api_headers, media_headers, has_cred).await?]
         } else {
-            illust_items(ctx, id, &body, headers, has_cred, want_original, page_range).await?
+            illust_items(
+                ctx,
+                id,
+                &body,
+                api_headers,
+                media_headers,
+                has_cred,
+                want_original,
+                page_range,
+            )
+            .await?
         };
 
         Ok(Extracted {
@@ -194,18 +205,20 @@ impl Extractor for PixivExtractor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn illust_items(
     ctx: &ExtractCtx,
     id: u64,
     body: &IllustBody,
-    headers: HeaderMap,
+    api_headers: HeaderMap,
+    media_headers: HeaderMap,
     has_cred: bool,
     want_original: bool,
     page_range: Option<(i64, i64)>,
 ) -> Result<Vec<MediaItem>, ExtractError> {
     let pages = if body.page_count() > 1 {
         let url = ajax_url(&format!("illust/{id}/pages"))?;
-        ajax_body::<Vec<PageItem>>(ctx, url, headers.clone(), has_cred).await?
+        ajax_body::<Vec<PageItem>>(ctx, url, api_headers, has_cred).await?
     } else {
         vec![PageItem {
             urls: body.urls.clone().unwrap_or_default(),
@@ -214,10 +227,14 @@ async fn illust_items(
     let mut items = Vec::with_capacity(pages.len());
     for (idx, page) in pages.into_iter().enumerate() {
         let Some(url) = pick_url(&page.urls, want_original) else {
-            return Err(ExtractError::Failed(format!(
-                "第 {} 页没有有效的图片地址",
-                idx + 1
-            )));
+            return if !has_cred {
+                Err(ExtractError::AuthRequired("pixiv".into()))
+            } else {
+                Err(ExtractError::Failed(format!(
+                    "第 {} 页没有有效的图片地址",
+                    idx + 1
+                )))
+            };
         };
         let filename = last_path_segment(&url);
         items.push(MediaItem {
@@ -225,7 +242,7 @@ async fn illust_items(
             kind: MediaKind::Photo,
             source: MediaSource::Direct {
                 url,
-                headers: headers.clone(),
+                headers: media_headers.clone(),
             },
             filename,
             cover: None,
@@ -241,16 +258,19 @@ async fn illust_items(
 async fn ugoira_item(
     ctx: &ExtractCtx,
     id: u64,
-    headers: HeaderMap,
+    api_headers: HeaderMap,
+    media_headers: HeaderMap,
     has_cred: bool,
 ) -> Result<MediaItem, ExtractError> {
     let url = ajax_url(&format!("illust/{id}/ugoira_meta"))?;
-    let meta: UgoiraMeta = ajax_body(ctx, url, headers.clone(), has_cred).await?;
-    let src = meta
-        .original_src
-        .as_deref()
-        .or(meta.src.as_deref())
-        .ok_or_else(|| ExtractError::Failed("缺少 ugoira zip 地址".into()))?;
+    let meta: UgoiraMeta = ajax_body(ctx, url, api_headers, has_cred).await?;
+    let Some(src) = meta.original_src.as_deref().or(meta.src.as_deref()) else {
+        return if !has_cred {
+            Err(ExtractError::AuthRequired("pixiv".into()))
+        } else {
+            Err(ExtractError::Failed("缺少 ugoira zip 地址".into()))
+        };
+    };
     let zip = Url::parse(src).map_err(|e| ExtractError::Failed(e.to_string()))?;
     if meta.frames.is_empty() {
         return Err(ExtractError::Failed("ugoira 没有帧".into()));
@@ -268,7 +288,7 @@ async fn ugoira_item(
         kind: MediaKind::Animation,
         source: MediaSource::UgoiraZip {
             zip,
-            headers,
+            headers: media_headers,
             frames,
         },
         filename: Some(format!("{id}_ugoira.zip")),
@@ -284,7 +304,8 @@ async fn ajax_body<T: DeserializeOwned>(
 ) -> Result<T, ExtractError> {
     let resp = ctx.http.fetch(HttpRequest::get(url, headers)).await?;
     match resp.status {
-        401 | 403 => {
+        401 => return Err(ExtractError::AuthRequired("pixiv".into())),
+        403 => {
             return if has_cred {
                 Err(ExtractError::Failed(format!("HTTP {}", resp.status)))
             } else {
@@ -334,7 +355,7 @@ fn cookie_from_req(req: &ExtractRequest) -> Option<String> {
 }
 
 fn normalize_cookie(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = strip_cookie_header(raw);
     if trimmed.contains('=') {
         trimmed.to_string()
     } else {
@@ -442,7 +463,11 @@ fn is_br_tag(s: &str) -> bool {
         return false;
     };
     let after = after.trim_start();
-    if after.len() < 2 || !after[..2].eq_ignore_ascii_case("br") {
+    if !after
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"br"))
+    {
         return false;
     }
     let rest = &after[2..];
@@ -649,20 +674,28 @@ pub struct PixivAuth {
 }
 
 impl PixivAuth {
-    async fn verify_cookie(&self, cookie: &str) -> Result<bool, AuthError> {
+    async fn verify_cookie(&self, cookie: &str) -> Result<CredentialStatus, AuthError> {
         let headers = pixiv_headers(Some(cookie)).map_err(|e| AuthError::Failed(e.to_string()))?;
         let url = ajax_url("user/extra").map_err(|e| AuthError::Failed(e.to_string()))?;
         let resp = self
             .http
-            .fetch(HttpRequest::get(url, headers))
+            .fetch(HttpRequest::get(url, headers).without_redirects())
             .await
             .map_err(|e| AuthError::Failed(e.to_string()))?;
-        if !(200..300).contains(&resp.status) {
-            return Ok(false);
+        match resp.status {
+            300..=399 | 401 | 403 => Ok(CredentialStatus::Invalid),
+            429 | 500..=599 => Ok(CredentialStatus::Unknown),
+            200..=299 => {
+                let env: AjaxEnvelope<serde_json::Value> = serde_json::from_slice(&resp.body)
+                    .map_err(|e| AuthError::Failed(e.to_string()))?;
+                Ok(if env.error {
+                    CredentialStatus::Invalid
+                } else {
+                    CredentialStatus::Valid
+                })
+            }
+            s => Err(AuthError::Failed(format!("HTTP {s}"))),
         }
-        let env: AjaxEnvelope<serde_json::Value> =
-            serde_json::from_slice(&resp.body).map_err(|e| AuthError::Failed(e.to_string()))?;
-        Ok(!env.error)
     }
 }
 
@@ -701,8 +734,14 @@ impl AuthProvider for PixivAuth {
                 if cookie.len() < 12 {
                     return Err(AuthError::Failed("cookie 太短".into()));
                 }
-                if !self.verify_cookie(&cookie).await? {
-                    return Err(AuthError::Failed("cookie 无效或已过期".into()));
+                match self.verify_cookie(&cookie).await? {
+                    CredentialStatus::Valid => {}
+                    CredentialStatus::Invalid | CredentialStatus::Expired => {
+                        return Err(AuthError::Failed("cookie 无效或已过期".into()));
+                    }
+                    CredentialStatus::Unknown => {
+                        return Err(AuthError::Failed("Pixiv 暂时不可用，请稍后重试".into()));
+                    }
                 }
                 session.method = Some(AuthMethod::Cookie);
                 session.step = 1;
@@ -721,11 +760,7 @@ impl AuthProvider for PixivAuth {
             return Ok(CredentialStatus::Invalid);
         };
         let cookie = normalize_cookie(raw);
-        if self.verify_cookie(&cookie).await? {
-            Ok(CredentialStatus::Valid)
-        } else {
-            Ok(CredentialStatus::Invalid)
-        }
+        self.verify_cookie(&cookie).await
     }
 
     async fn refresh(&self, _credential: &Credential) -> Result<Option<Credential>, AuthError> {
@@ -813,6 +848,11 @@ mod tests {
         assert_eq!(html_to_text("A &amp; B <b>C</b>"), "A & B C");
         assert_eq!(html_to_text("  <p>x</p>  "), "x");
         assert!(html_to_text("   ").is_empty());
+        assert_eq!(html_to_text("<お知らせ><a猫><br>下一行"), "下一行");
+        assert_eq!(
+            html_to_text("前文<お知らせ><a猫><br>下一行"),
+            "前文\n下一行"
+        );
     }
 
     #[test]
@@ -853,6 +893,10 @@ mod tests {
     fn cookie_normalize() {
         assert_eq!(normalize_cookie(" abc123 "), "PHPSESSID=abc123");
         assert_eq!(normalize_cookie("PHPSESSID=abc123"), "PHPSESSID=abc123");
+        assert_eq!(
+            normalize_cookie("Cookie: PHPSESSID=123_abc"),
+            "PHPSESSID=123_abc"
+        );
         assert_eq!(
             normalize_cookie("PHPSESSID=abc; other=1"),
             "PHPSESSID=abc; other=1"
@@ -936,6 +980,7 @@ mod tests {
             };
             assert_eq!(url.as_str(), "https://i.pximg.net/img-original/7_p1.png");
             assert_eq!(headers[REFERER], REFERER_PIXIV);
+            assert!(headers.get(COOKIE).is_none());
             assert_eq!(http.last(DETAIL).headers[COOKIE], "PHPSESSID=abc");
         }
 
@@ -1049,6 +1094,71 @@ mod tests {
             let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
             assert_eq!(keys, ["12", "8", "5"]);
             assert_eq!(entries[0].url.as_str(), "https://www.pixiv.net/artworks/12");
+        }
+
+        #[tokio::test]
+        async fn anonymous_null_urls_and_http_401_require_auth() {
+            let r18_http = Arc::new(FakeHttp::new().json(
+                DETAIL,
+                ok(json!({ "illustTitle": "r18", "pageCount": 1, "urls": { "original": null, "regular": null } })),
+            ));
+            let r18_ext = PixivExtractor::new(r18_http.clone());
+            let anon = request(
+                "pixiv",
+                "https://www.pixiv.net/artworks/7",
+                OptionValues::new(),
+                None,
+            );
+            let err = r18_ext.extract(&r18_http.ctx(), &anon).await.unwrap_err();
+            assert!(matches!(err, ExtractError::AuthRequired(_)), "{err:?}");
+
+            let http_401 = Arc::new(FakeHttp::new().status(DETAIL, 401, "{}"));
+            let ext_401 = PixivExtractor::new(http_401.clone());
+            let logged_in = request(
+                "pixiv",
+                "https://www.pixiv.net/artworks/7",
+                OptionValues::new(),
+                Some("PHPSESSID=expired_cookie"),
+            );
+            let err = ext_401
+                .extract(&http_401.ctx(), &logged_in)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ExtractError::AuthRequired(_)), "{err:?}");
+        }
+
+        #[tokio::test]
+        async fn pixiv_auth_check_handles_503_302_and_200() {
+            let cred = Credential {
+                extractor_id: "pixiv".into(),
+                method: AuthMethod::Cookie,
+                payload: b"PHPSESSID=123456789012".to_vec(),
+                expires_at: None,
+            };
+            let endpoint = "www.pixiv.net/ajax/user/extra";
+
+            let server_err = Arc::new(FakeHttp::new().status(endpoint, 503, ""));
+            let ext = PixivExtractor::new(server_err.clone());
+            assert_eq!(
+                ext.auth().unwrap().check(&cred).await.unwrap(),
+                CredentialStatus::Unknown
+            );
+            assert!(!server_err.last(endpoint).follow_redirects);
+
+            let redirect = Arc::new(FakeHttp::new().status(endpoint, 302, ""));
+            let ext = PixivExtractor::new(redirect);
+            assert_eq!(
+                ext.auth().unwrap().check(&cred).await.unwrap(),
+                CredentialStatus::Invalid
+            );
+
+            let ok_http =
+                Arc::new(FakeHttp::new().json(endpoint, json!({ "error": false, "body": {} })));
+            let ext = PixivExtractor::new(ok_http);
+            assert_eq!(
+                ext.auth().unwrap().check(&cred).await.unwrap(),
+                CredentialStatus::Valid
+            );
         }
     }
 }

@@ -4,7 +4,7 @@ use super::auth::{cookie_has_value, join_pairs, map_bili_code, merge_cookies};
 use super::content::{article_from_api, audio_from_api, live_from_room};
 use super::dynamic::{
     OpusProjection, apply_opus, dynamic_from_item, embedded_url, needs_opus, opus_from_item,
-    source_id,
+    pictures_from_dynamic, source_id,
 };
 use super::links::{av_digits, is_bvid, parse_target};
 use super::video::extracted_from_view;
@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 use url::Url;
 
-use feedbot_site_common::{BROWSER_UA, json_str, json_u64};
+use feedbot_site_common::{BROWSER_UA, is_digits, json_str, json_u64};
 
 const ACCEPT: &str = "application/json, text/plain, */*";
 const ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
@@ -73,7 +73,7 @@ impl BilibiliExtractor {
     ) -> Result<Extracted, ExtractError> {
         let digits = id
             .get(2..)
-            .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+            .filter(|s| is_digits(s))
             .ok_or(ExtractError::Unsupported)?;
         let key = if id.len() >= 2 && id[..2].eq_ignore_ascii_case("ss") {
             "season_id"
@@ -89,22 +89,8 @@ impl BilibiliExtractor {
                 cookie,
             )
             .await?;
-        let episodes = root
-            .pointer("/result/episodes")
-            .and_then(Value::as_array)
-            .ok_or_else(|| ExtractError::Failed("番剧缺少分集".into()))?;
-        let episode = if key == "ep_id" {
-            episodes
-                .iter()
-                .find(|e| json_u64(e, "/id").map(|n| n.to_string()) == Some(digits.into()))
-                .or_else(|| episodes.first())
-        } else {
-            episodes.first()
-        }
-        .ok_or_else(|| ExtractError::Failed("番剧没有分集".into()))?;
-        let bvid = json_str(episode, "/bvid")
-            .ok_or_else(|| ExtractError::Failed("番剧缺少 bvid".into()))?;
-        self.extract_video(ctx, Some(bvid), None, cookie, options)
+        let bvid = bangumi_episode_bvid(&root, key, digits)?;
+        self.extract_video(ctx, Some(&bvid), None, cookie, options)
             .await
     }
 
@@ -151,24 +137,30 @@ impl BilibiliExtractor {
             .cloned()
             .ok_or_else(|| ExtractError::Failed("动态不存在".into()))?;
         let mut extracted = dynamic_from_item(id, &item, &media_headers(cookie)?)?;
+        let source_item = item.get("orig").filter(|v| !v.is_null()).unwrap_or(&item);
+        let source_dynamic = source_item
+            .pointer("/modules/module_dynamic")
+            .unwrap_or(&Value::Null);
         if needs_opus(&item)
-            && let Ok(opus) = self.fetch_opus(ctx, source_id(&item, id), cookie).await
+            && let Ok(opus) = self
+                .fetch_opus(ctx, source_id(source_item, id), cookie)
+                .await
         {
-            apply_opus(&mut extracted, opus);
+            apply_opus(&mut extracted, opus, &item);
         }
-        if extracted.items.is_empty()
-            && let Some(url) = embedded_url(
-                item.pointer("/modules/module_dynamic/major")
-                    .unwrap_or(&Value::Null),
-            )
+        if pictures_from_dynamic(source_dynamic).is_empty()
+            && let Some(url) =
+                embedded_url(source_dynamic.pointer("/major").unwrap_or(&Value::Null))
             && let Ok(parsed) = Url::parse(&url)
             && let Some(target) = parse_target(&parsed)
-            && let Ok(mut nested) = self.extract_nested(ctx, target, cookie, options).await
+            && let Ok(nested) = self.extract_nested(ctx, target, cookie, options).await
         {
             if extracted.title.as_deref().is_none_or(str::is_empty) {
-                extracted.title = nested.title.take();
+                extracted.title = nested.title;
             }
-            extracted.items.append(&mut nested.items);
+            if !nested.items.is_empty() {
+                extracted.items = nested.items;
+            }
         }
         Ok(extracted)
     }
@@ -320,12 +312,13 @@ impl BilibiliExtractor {
                 build_url(base, path, params)?
             };
             let resp = ctx.http.fetch(HttpRequest::get(url, headers)).await?;
+            check_http_status(resp.status)?;
             let value: Value = serde_json::from_slice(&resp.body)
                 .map_err(|e| ExtractError::Failed(e.to_string()))?;
             let code = value
                 .get("code")
                 .and_then(Value::as_i64)
-                .unwrap_or_default();
+                .ok_or_else(|| ExtractError::Failed("Bilibili 响应缺少 code".into()))?;
             if code == -352 && attempt == 0 {
                 self.ensure_buvid(ctx, true).await;
                 continue;
@@ -358,6 +351,7 @@ impl BilibiliExtractor {
             .http
             .fetch(HttpRequest::get(url, self.request_headers(cookie)?))
             .await?;
+        check_http_status(resp.status)?;
         let mixin = serde_json::from_slice::<Value>(&resp.body)
             .ok()
             .and_then(|nav| wbi::mixin_from_nav(&nav))
@@ -371,13 +365,16 @@ impl BilibiliExtractor {
 
     pub(super) async fn ensure_buvid(&self, ctx: &ExtractCtx, force: bool) {
         {
-            let guard = self.device_cookie.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.device_cookie.lock().unwrap_or_else(|e| e.into_inner());
             if !force
                 && guard
                     .as_deref()
                     .is_some_and(|c| cookie_has_value(c, "buvid3"))
             {
                 return;
+            }
+            if force {
+                *guard = None;
             }
         }
         let Ok(url) = Url::parse(&format!("{}/x/frontend/finger/spi", self.api_base)) else {
@@ -402,9 +399,7 @@ impl BilibiliExtractor {
             pairs.insert("buvid4".into(), v.to_string());
         }
         let joined = join_pairs(&pairs);
-        if let Ok(mut guard) = self.device_cookie.lock() {
-            *guard = Some(joined);
-        }
+        *self.device_cookie.lock().unwrap_or_else(|e| e.into_inner()) = Some(joined);
     }
 
     pub(super) fn request_headers(&self, account: Option<&str>) -> Result<HeaderMap, ExtractError> {
@@ -418,8 +413,20 @@ impl BilibiliExtractor {
     }
 }
 
-pub(super) fn media_headers(cookie: Option<&str>) -> Result<HeaderMap, ExtractError> {
-    browser_headers(cookie)
+pub(super) fn media_headers(_cookie: Option<&str>) -> Result<HeaderMap, ExtractError> {
+    // Never forward session cookies to CDN/image hosts.
+    browser_headers(None)
+}
+
+fn check_http_status(status: u16) -> Result<(), ExtractError> {
+    match status {
+        200..=299 => Ok(()),
+        412 => Err(ExtractError::Failed(
+            "Bilibili 风控校验失败（HTTP 412），请稍后重试或使用 /login bili 更新登录状态".into(),
+        )),
+        429 | 500..=599 => Err(ExtractError::Network(format!("HTTP {status}"))),
+        _ => Err(ExtractError::Failed(format!("HTTP {status}"))),
+    }
 }
 
 pub(super) fn browser_headers(cookie: Option<&str>) -> Result<HeaderMap, ExtractError> {
@@ -460,6 +467,34 @@ pub(super) fn build_url(
         }
     }
     Ok(url)
+}
+
+fn bangumi_episode_bvid(root: &Value, key: &str, digits: &str) -> Result<String, ExtractError> {
+    let main_episodes = root
+        .pointer("/result/episodes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let section_episodes = root
+        .pointer("/result/section")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|sec| sec.get("episodes").and_then(Value::as_array))
+        .flatten();
+    let mut all_episodes = main_episodes.iter().chain(section_episodes);
+    let episode = if key == "ep_id" {
+        all_episodes
+            .find(|e| json_u64(e, "/id").map(|n| n.to_string()) == Some(digits.into()))
+            .ok_or_else(|| ExtractError::Failed("未找到指定番剧分集".into()))?
+    } else {
+        all_episodes
+            .next()
+            .ok_or_else(|| ExtractError::Failed("番剧没有分集".into()))?
+    };
+    json_str(episode, "/bvid")
+        .map(str::to_string)
+        .ok_or_else(|| ExtractError::Failed("番剧缺少 bvid".into()))
 }
 
 #[cfg(test)]
@@ -566,7 +601,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["https://mirror.example/a.m4s", "https://upos.example/a.m4s"]
         );
-        assert_eq!(headers[http::header::COOKIE], "SESSDATA=s");
+        assert!(!headers.contains_key(http::header::COOKIE));
         assert_eq!(headers[http::header::REFERER], "https://www.bilibili.com/");
         assert_eq!(headers[http::header::RANGE], "bytes=0-");
         let play = http.last("api.bilibili.com/x/player/playurl");
@@ -628,5 +663,127 @@ mod tests {
         let paths: Vec<String> = http.urls().iter().map(|u| u.path().to_string()).collect();
         let count = |suffix: &str| paths.iter().filter(|p| p.ends_with(suffix)).count();
         assert_eq!((count("/spi"), count("/nav"), count("/space")), (2, 2, 2));
+    }
+
+    #[tokio::test]
+    async fn bangumi_searches_sections_and_rejects_missing_ep_id() {
+        let http = Arc::new(base().json(
+            "api.bilibili.com/pgc/view/web/season",
+            json!({
+                "code": 0,
+                "result": {
+                    "episodes": [{ "id": 100, "bvid": "BV1xx411c7mD" }],
+                    "section": [{ "episodes": [{ "id": 200, "bvid": "BV1yy411c7mD" }] }]
+                }
+            }),
+        )
+        .json(
+            "api.bilibili.com/x/web-interface/view",
+            json!({ "code": 0, "data": {
+                "bvid": "BV1yy411c7mD", "cid": 9, "title": "特典",
+                "owner": { "mid": 2, "name": "up" }
+            } }),
+        )
+        .json(
+            "api.bilibili.com/x/player/playurl",
+            json!({ "code": 0, "data": { "durl": [{ "url": "https://upos.example/s.mp4" }] } }),
+        ));
+        let ext = extractor(&http);
+        let found = ext
+            .extract(
+                &http.ctx(),
+                &request(
+                    "bilibili",
+                    "https://www.bilibili.com/bangumi/play/ep200",
+                    OptionValues::new(),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.title.as_deref(), Some("特典"));
+
+        let missing = ext
+            .extract(
+                &http.ctx(),
+                &request(
+                    "bilibili",
+                    "https://www.bilibili.com/bangumi/play/ep999",
+                    OptionValues::new(),
+                    None,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, ExtractError::Failed(m) if m.contains("未找到指定番剧分集")));
+    }
+
+    #[tokio::test]
+    async fn dynamic_with_embedded_video_and_cover_extracts_nested_video() {
+        let http = Arc::new(
+            base()
+                .json(
+                    "api.bilibili.com/x/polymer/web-dynamic/v1/detail",
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "item": {
+                                "id_str": "555",
+                                "type": "DYNAMIC_TYPE_FORWARD",
+                                "modules": {
+                                    "module_author": { "name": "转发者", "mid": 1 },
+                                    "module_dynamic": { "desc": { "text": "转发评论" } }
+                                },
+                                "orig": {
+                                    "id_str": "444",
+                                    "modules": {
+                                        "module_author": { "name": "原作者", "mid": 2 },
+                                        "module_dynamic": {
+                                            "desc": { "text": "正文" },
+                                            "major": {
+                                                "archive": {
+                                                    "bvid": "BV1xx411c7mD",
+                                                    "cover": "https://i0.hdslb.com/cover.jpg",
+                                                    "title": "视频标题"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .json(
+                    "api.bilibili.com/x/web-interface/view",
+                    json!({ "code": 0, "data": {
+                        "bvid": "BV1xx411c7mD", "cid": 5, "title": "视频标题",
+                        "owner": { "mid": 2, "name": "原作者" }
+                    } }),
+                )
+                .json(
+                    "api.bilibili.com/x/player/playurl",
+                    json!({ "code": 0, "data": { "durl": [{ "url": "https://upos.example/v.mp4" }] } }),
+                ),
+        );
+        let ext = extractor(&http);
+        let req = request(
+            "bilibili",
+            "https://www.bilibili.com/opus/555",
+            OptionValues::new(),
+            None,
+        );
+        let extracted = ext.extract(&http.ctx(), &req).await.unwrap();
+        assert_eq!(extracted.items.len(), 1);
+        assert_eq!(
+            extracted.items[0].kind,
+            feedbot_core::extract::MediaKind::Video
+        );
+        assert!(
+            extracted
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("转发评论") && d.contains("转发自 原作者"))
+        );
     }
 }

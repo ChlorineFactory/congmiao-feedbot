@@ -10,11 +10,13 @@ pub use qr::render_qr_png;
 
 use feedbot_core::{
     ExtractError, ExtractRequest, HttpClient, HttpRequest, MediaError, Ytdlp, YtdlpSpec,
+    extract::HttpMethod,
 };
 use http::HeaderMap;
 use serde_json::Value;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use url::Url;
+use url::{Host, Url};
 
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -108,11 +110,11 @@ pub fn select_pages<T>(mut items: Vec<T>, range: Option<(i64, i64)>) -> Vec<T> {
     let Some((start, end)) = range else {
         return items;
     };
-    if items.is_empty() || start > end {
+    if items.is_empty() || start > end || end < 1 {
         return Vec::new();
     }
-    let start = usize::try_from(start.max(1)).unwrap_or(1);
-    let end = usize::try_from(end.max(1)).unwrap_or(1);
+    let start = usize::try_from(start.max(1)).unwrap_or(usize::MAX);
+    let end = usize::try_from(end).unwrap_or(usize::MAX);
     if start > items.len() {
         return Vec::new();
     }
@@ -131,21 +133,108 @@ pub fn rewrite_host(url: &Url, from: &[&str], to: &str) -> Option<Url> {
     Some(url)
 }
 
-/// Follow a known URL shortener to its target with one `HEAD` request; other
-/// URLs are returned unchanged.
+fn is_safe_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || is_cgnat
+        || octets[0] == 0)
+}
+
+fn is_safe_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_safe_ipv4(v4);
+    }
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local())
+}
+
+/// Reject non-HTTP(S) schemes, localhost names, and private/loopback/link-local IP literals.
+pub fn is_safe_redirect_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            let host = lower.trim_end_matches('.');
+            !host.is_empty()
+                && host.contains('.')
+                && host != "localhost"
+                && !host.ends_with(".localhost")
+                && !host.ends_with(".local")
+                && !host.ends_with(".internal")
+                && !host.ends_with(".lan")
+                && !host.ends_with(".home.arpa")
+        }
+        Some(Host::Ipv4(ip)) => is_safe_ipv4(ip),
+        Some(Host::Ipv6(ip)) => is_safe_ipv6(ip),
+        None => false,
+    }
+}
+
+/// Follow redirects manually hop-by-hop with SSRF validation on every `Location`.
+pub async fn expand_redirects_safe(
+    http: &dyn HttpClient,
+    url: &Url,
+    method: HttpMethod,
+    max_hops: usize,
+) -> Result<Url, ExtractError> {
+    if !is_safe_redirect_url(url) {
+        return Err(ExtractError::Failed("重定向目标地址不受支持".into()));
+    }
+    let mut current = url.clone();
+    for _ in 0..max_hops {
+        let req = match method {
+            HttpMethod::Head => HttpRequest::head(current.clone(), HeaderMap::new()),
+            _ => HttpRequest::get(current.clone(), HeaderMap::new()),
+        }
+        .without_redirects();
+        let resp = http.fetch(req).await?;
+        if (300..400).contains(&resp.status) {
+            let Some(location) = resp
+                .headers
+                .get(http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(current);
+            };
+            let next = current
+                .join(location)
+                .map_err(|e| ExtractError::Failed(e.to_string()))?;
+            if !is_safe_redirect_url(&next) {
+                return Err(ExtractError::Failed("重定向目标地址不受支持".into()));
+            }
+            current = next;
+        } else {
+            return Ok(current);
+        }
+    }
+    Err(ExtractError::Failed("短链重定向次数过多".into()))
+}
+
+/// Follow a known URL shortener hop-by-hop safely; other URLs are returned unchanged.
 pub async fn expand_shortlink(http: &dyn HttpClient, url: &Url) -> Result<Url, ExtractError> {
     if !is_shortener(url) {
         return Ok(url.clone());
     }
-    let resp = http
-        .fetch(HttpRequest::head(url.clone(), HeaderMap::new()))
-        .await?;
-    Ok(resp.final_url)
+    expand_redirects_safe(http, url, HttpMethod::Head, 5).await
 }
 
 fn is_shortener(url: &Url) -> bool {
     matches!(
-        url.host_str().unwrap_or(""),
+        url.host_str().unwrap_or("").to_ascii_lowercase().as_str(),
         "t.co"
             | "b23.tv"
             | "b23.wtf"
@@ -190,5 +279,137 @@ impl Ytdlp for NoYtdlp {
         _spec: &YtdlpSpec,
     ) -> Result<(), MediaError> {
         Err(Self::unavailable())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use feedbot_core::extract::HttpResponse;
+    use http::HeaderValue;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("test future should complete without yielding"),
+        }
+    }
+
+    struct MockRedirectHttp {
+        steps: Vec<(u16, Option<&'static str>)>,
+        seen: Mutex<Vec<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for MockRedirectHttp {
+        async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, ExtractError> {
+            let mut seen = self.seen.lock().unwrap();
+            let idx = seen.len();
+            seen.push(req.follow_redirects);
+            let (status, location) = self.steps[idx];
+            let mut headers = HeaderMap::new();
+            if let Some(loc) = location {
+                headers.insert(http::header::LOCATION, HeaderValue::from_static(loc));
+            }
+            Ok(HttpResponse {
+                status,
+                headers,
+                body: Bytes::new(),
+                final_url: req.url,
+            })
+        }
+    }
+
+    #[test]
+    fn select_pages_rejects_non_positive_ranges() {
+        assert_eq!(select_pages(vec![1, 2, 3], Some((0, 0))), Vec::<i32>::new());
+        assert_eq!(
+            select_pages(vec![1, 2, 3], Some((-5, -1))),
+            Vec::<i32>::new()
+        );
+        assert_eq!(select_pages(vec![1, 2, 3], Some((0, 2))), vec![1, 2]);
+        assert_eq!(select_pages(vec![1, 2, 3], Some((2, 99))), vec![2, 3]);
+    }
+
+    #[test]
+    fn safe_redirect_url_blocks_private_loopback_and_non_http() {
+        assert!(is_safe_redirect_url(
+            &Url::parse("https://www.bilibili.com/video/BV1xx411c7mD").unwrap()
+        ));
+        for blocked in [
+            "http://127.0.0.1:3000/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://100.64.0.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://localhost/admin",
+            "http://localhost./admin",
+            "http://sub.localhost/admin",
+            "http://netease-api:3000/login/status",
+            "http://printer.local/",
+            "http://metadata.google.internal/",
+            "ftp://example.com/file",
+        ] {
+            assert!(
+                !is_safe_redirect_url(&Url::parse(blocked).unwrap()),
+                "expected {blocked} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_redirects_safe_follows_chain_and_blocks_ssrf_and_loops() {
+        let ok_http = MockRedirectHttp {
+            steps: vec![
+                (302, Some("https://b23.tv/step2")),
+                (301, Some("https://www.bilibili.com/video/BV1xx411c7mD")),
+                (200, None),
+            ],
+            seen: Mutex::new(Vec::new()),
+        };
+        let out = block_on_ready(expand_shortlink(
+            &ok_http,
+            &Url::parse("https://b23.tv/abc").unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(out.as_str(), "https://www.bilibili.com/video/BV1xx411c7mD");
+        assert!(ok_http.seen.lock().unwrap().iter().all(|follow| !*follow));
+
+        let ssrf_http = MockRedirectHttp {
+            steps: vec![(302, Some("http://127.0.0.1:3000/login/status"))],
+            seen: Mutex::new(Vec::new()),
+        };
+        let err = block_on_ready(expand_redirects_safe(
+            &ssrf_http,
+            &Url::parse("https://163cn.tv/abc").unwrap(),
+            HttpMethod::Head,
+            5,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, ExtractError::Failed(m) if m.contains("不受支持")));
+
+        let loop_http = MockRedirectHttp {
+            steps: vec![
+                (302, Some("https://163cn.tv/a")),
+                (302, Some("https://163cn.tv/b")),
+            ],
+            seen: Mutex::new(Vec::new()),
+        };
+        let err = block_on_ready(expand_redirects_safe(
+            &loop_http,
+            &Url::parse("https://163cn.tv/start").unwrap(),
+            HttpMethod::Head,
+            2,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, ExtractError::Failed(m) if m.contains("次数过多")));
     }
 }

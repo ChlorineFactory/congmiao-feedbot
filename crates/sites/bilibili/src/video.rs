@@ -138,21 +138,37 @@ pub(super) fn play_source(
         });
     }
     let videos = play.pointer("/dash/video").and_then(Value::as_array)?;
-    let audio_bandwidth = json_u64(play, "/dash/audio/0/bandwidth").unwrap_or(0);
+    let (audio, audio_bandwidth) = play
+        .pointer("/dash/audio")
+        .and_then(Value::as_array)
+        .and_then(|tracks| {
+            tracks.iter().find_map(|entry| {
+                let urls = stream_urls(entry, &["baseUrl", "base_url"], cdn)?;
+                let bw = json_u64(entry, "/bandwidth").unwrap_or(0);
+                Some((urls, bw))
+            })
+        })
+        .map(|(urls, bw)| (Some(urls), bw))
+        .unwrap_or((None, 0));
     let duration = json_u64(play, "/dash/duration")
         .or_else(|| json_u64(play, "/timelength").map(|ms| ms / 1000));
     let fits = |stream: &Value| match (max_bytes, duration, json_u64(stream, "/bandwidth")) {
         // 10 % headroom for container overhead and bitrate peaks.
         (Some(max), Some(secs), Some(bandwidth)) => {
-            (bandwidth + audio_bandwidth).saturating_mul(secs) / 8 <= max / 10 * 9
+            bandwidth
+                .saturating_add(audio_bandwidth)
+                .saturating_mul(secs)
+                / 8
+                <= max / 10 * 9
         }
         _ => false,
     };
-    let selected = pick_video_stream(videos, target_height, fits)?;
+    let usable: Vec<&Value> = videos
+        .iter()
+        .filter(|s| stream_urls(s, &["baseUrl", "base_url"], cdn).is_some())
+        .collect();
+    let selected = pick_video_stream(&usable, target_height, fits)?;
     let stream = stream_urls(selected, &["baseUrl", "base_url"], cdn)?;
-    let audio = play
-        .pointer("/dash/audio/0")
-        .and_then(|stream| stream_urls(stream, &["baseUrl", "base_url"], cdn));
     Some(MediaSource::Streams {
         stream,
         audio,
@@ -179,42 +195,124 @@ fn stream_urls(
     cdn.order(primary, backups)
 }
 
-/// Highest AVC stream within `target` height that `fits` the upload limit;
-/// otherwise the highest within `target`, transcoded later if too large.
-pub(super) fn pick_video_stream(
-    streams: &[Value],
+/// Highest AVC stream within `target` height that `fits` the upload limit,
+/// otherwise the highest AVC within `target` (transcoded later if too large),
+/// falling back to non-AVC only when no AVC stream is available within `target`.
+pub(super) fn pick_video_stream<'a>(
+    streams: &[&'a Value],
     target: u32,
     fits: impl Fn(&Value) -> bool,
-) -> Option<&Value> {
+) -> Option<&'a Value> {
     let target = u64::from(target);
-    let within = |s: &&Value| json_u64(s, "/height").unwrap_or(u64::MAX) <= target;
-    let avc = |s: &&Value| {
+    let within = |s: &&&Value| json_u64(s, "/height").unwrap_or(u64::MAX) <= target;
+    let avc = |s: &&&Value| {
         json_u64(s, "/codecid") == Some(7)
             || json_str(s, "/codecs").is_some_and(|c| c.starts_with("avc"))
     };
-    let height = |s: &&Value| json_u64(s, "/height").unwrap_or_default();
+    let rank = |s: &&&Value| {
+        (
+            json_u64(s, "/height").unwrap_or_default(),
+            json_u64(s, "/bandwidth").unwrap_or_default(),
+        )
+    };
+    let min_rank = |s: &&&Value| {
+        (
+            json_u64(s, "/height").unwrap_or(u64::MAX),
+            json_u64(s, "/bandwidth").unwrap_or(u64::MAX),
+        )
+    };
     streams
         .iter()
-        .filter(within)
-        .filter(avc)
-        .filter(|s| fits(s))
-        .max_by_key(height)
-        .or_else(|| streams.iter().filter(within).filter(avc).max_by_key(height))
+        .copied()
+        .filter(|s| within(&s) && avc(&s) && fits(s))
+        .max_by_key(|s| rank(&s))
         .or_else(|| {
             streams
                 .iter()
-                .filter(within)
-                .max_by_key(|s| json_u64(s, "/height").unwrap_or_default())
+                .copied()
+                .filter(|s| within(&s) && avc(&s))
+                .max_by_key(|s| rank(&s))
         })
         .or_else(|| {
             streams
                 .iter()
-                .filter(avc)
-                .min_by_key(|s| json_u64(s, "/height").unwrap_or(u64::MAX))
+                .copied()
+                .filter(|s| within(&s) && fits(s))
+                .max_by_key(|s| rank(&s))
         })
         .or_else(|| {
             streams
                 .iter()
-                .min_by_key(|s| json_u64(s, "/height").unwrap_or(u64::MAX))
+                .copied()
+                .filter(|s| within(&s))
+                .max_by_key(|s| rank(&s))
         })
+        .or_else(|| {
+            streams
+                .iter()
+                .copied()
+                .filter(|s| avc(&s))
+                .min_by_key(|s| min_rank(&s))
+        })
+        .or_else(|| streams.iter().copied().min_by_key(|s| min_rank(&s)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dash_prefers_avc_and_higher_bandwidth_on_tie_and_skips_invalid_audio() {
+        let avc_preferred = json!({
+            "dash": {
+                "duration": 100,
+                "video": [
+                    { "baseUrl": "https://upos.example/1080_avc_big.m4s", "height": 1080, "codecid": 7, "bandwidth": 8_000_000 },
+                    { "baseUrl": "https://upos.example/1080_av1_fit.m4s", "height": 1080, "codecid": 13, "bandwidth": 2_000_000 }
+                ],
+                "audio": [
+                    { "baseUrl": "invalid" },
+                    { "baseUrl": "https://upos.example/audio.m4s", "bandwidth": 128_000 }
+                ]
+            }
+        });
+        let Some(MediaSource::Streams {
+            stream,
+            audio: Some(audio),
+            ..
+        }) = play_source(
+            &avc_preferred,
+            1080,
+            Some(50_000_000),
+            BilibiliCdn::BaseUrl,
+            HeaderMap::new(),
+        )
+        else {
+            panic!("expected streams");
+        };
+        assert_eq!(
+            stream.urls[0].as_str(),
+            "https://upos.example/1080_avc_big.m4s"
+        );
+        assert_eq!(audio.urls[0].as_str(), "https://upos.example/audio.m4s");
+
+        let tied = json!({
+            "dash": {
+                "duration": 100,
+                "video": [
+                    { "baseUrl": "https://upos.example/720_a.m4s", "height": 720, "codecid": 7, "bandwidth": 1_000_000 },
+                    { "baseUrl": "https://upos.example/720_b.m4s", "height": 720, "codecid": 7, "bandwidth": 2_000_000 },
+                    { "baseUrl": "https://upos.example/720_c.m4s", "height": 720, "codecid": 7, "bandwidth": 1_500_000 }
+                ],
+                "audio": [{ "baseUrl": "https://upos.example/audio.m4s", "bandwidth": 128_000 }]
+            }
+        });
+        let Some(MediaSource::Streams { stream, .. }) =
+            play_source(&tied, 720, None, BilibiliCdn::BaseUrl, HeaderMap::new())
+        else {
+            panic!("expected 720p stream");
+        };
+        assert_eq!(stream.urls[0].as_str(), "https://upos.example/720_b.m4s");
+    }
 }

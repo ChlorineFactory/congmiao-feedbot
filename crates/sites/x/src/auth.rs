@@ -22,21 +22,28 @@ pub struct XAuth {
     pub(super) query_ids: XQueryIds,
 }
 
+enum VerifyOutcome {
+    Valid,
+    Invalid(String),
+    Inconclusive(String),
+}
+
 impl XAuth {
-    pub(super) async fn verify_cookie(&self, cookie: &str) -> Result<(), AuthError> {
+    async fn probe_cookie(&self, cookie: &str) -> Result<VerifyOutcome, AuthError> {
         if cookie_value(cookie, "auth_token").is_none_or(|v| v.len() < 8) {
-            return Err(AuthError::Failed(
+            return Ok(VerifyOutcome::Invalid(
                 "cookie 缺少 auth_token 或太短。请复制 Value，不是名称。".into(),
             ));
         }
         if cookie_value(cookie, "ct0").is_none_or(|v| v.len() < 8) {
-            return Err(AuthError::Failed(
+            return Ok(VerifyOutcome::Invalid(
                 "cookie 缺少 ct0。请同时粘贴 auth_token 和 ct0，例如：\nauth_token=xxxx; ct0=yyyy"
                     .into(),
             ));
         }
-        let headers = api_headers(Some(cookie))
-            .map_err(|_| AuthError::Failed("cookie 含有非法字符".into()))?;
+        let Ok(headers) = api_headers(Some(cookie)) else {
+            return Ok(VerifyOutcome::Invalid("cookie 含有非法字符".into()));
+        };
         let url = graphql_url(
             &self.query_ids.user_by_screen_name,
             "UserByScreenName",
@@ -53,35 +60,38 @@ impl XAuth {
             .map_err(|e| AuthError::Failed(e.to_string()))?;
         let status = resp.status;
         if (300..400).contains(&status) || status == 401 {
-            return Err(AuthError::Failed(format!(
+            return Ok(VerifyOutcome::Invalid(format!(
                 "cookie 无效或已过期 (HTTP {status})"
             )));
         }
         let body = String::from_utf8_lossy(&resp.body);
         if status == 403 {
+            let body_lower = body.to_ascii_lowercase();
             if graphql_auth_rejected(&serde_json::from_str(&body).unwrap_or(Value::Null))
-                || body.to_ascii_lowercase().contains("bad authentication")
+                || body_lower.contains("bad authentication")
+                || body_lower.contains("csrf")
             {
-                return Err(AuthError::Failed(format!(
+                return Ok(VerifyOutcome::Invalid(format!(
                     "cookie 无效或已过期 (HTTP {status})"
                 )));
             }
-            tracing::warn!(
-                status,
-                "x cookie probe returned 403; accepting structurally valid cookies"
-            );
-            return Ok(());
+            tracing::warn!(status, "x cookie probe returned inconclusive 403");
+            return Ok(VerifyOutcome::Inconclusive(format!(
+                "无法验证 X cookie (HTTP {status})"
+            )));
         }
         if !(200..300).contains(&status) {
-            tracing::warn!(status, "x cookie probe inconclusive; accepting cookies");
-            return Ok(());
+            tracing::warn!(status, "x cookie probe returned non-2xx status");
+            return Ok(VerifyOutcome::Inconclusive(format!(
+                "无法验证 X cookie (HTTP {status})"
+            )));
         }
         if let Ok(json) = serde_json::from_str::<Value>(&body)
             && graphql_auth_rejected(&json)
         {
-            return Err(AuthError::Failed("cookie 无效或已过期".into()));
+            return Ok(VerifyOutcome::Invalid("cookie 无效或已过期".into()));
         }
-        Ok(())
+        Ok(VerifyOutcome::Valid)
     }
 }
 
@@ -117,7 +127,12 @@ impl AuthProvider for XAuth {
             AuthInput::Poll => Err(AuthError::Failed("X 登录不需要轮询".into())),
             AuthInput::Text(text) => {
                 let cookie = normalize_cookie(&text);
-                self.verify_cookie(&cookie).await?;
+                match self.probe_cookie(&cookie).await? {
+                    VerifyOutcome::Valid => {}
+                    VerifyOutcome::Invalid(msg) | VerifyOutcome::Inconclusive(msg) => {
+                        return Err(AuthError::Failed(msg));
+                    }
+                }
                 session.method = Some(AuthMethod::Cookie);
                 session.step = 1;
                 Ok(AuthProgress::Completed(Credential {
@@ -135,14 +150,10 @@ impl AuthProvider for XAuth {
             return Ok(CredentialStatus::Invalid);
         };
         let cookie = normalize_cookie(raw);
-        match self.verify_cookie(&cookie).await {
-            Ok(()) => Ok(CredentialStatus::Valid),
-            Err(AuthError::Failed(msg))
-                if msg.contains("无效") || msg.contains("缺少") || msg.contains("非法") =>
-            {
-                Ok(CredentialStatus::Invalid)
-            }
-            Err(e) => Err(e),
+        match self.probe_cookie(&cookie).await? {
+            VerifyOutcome::Valid => Ok(CredentialStatus::Valid),
+            VerifyOutcome::Invalid(_) => Ok(CredentialStatus::Invalid),
+            VerifyOutcome::Inconclusive(_) => Ok(CredentialStatus::Unknown),
         }
     }
 
@@ -152,7 +163,9 @@ impl AuthProvider for XAuth {
 }
 
 pub(super) fn cookie_from_req(req: &ExtractRequest) -> Option<String> {
-    credential_text(req).map(normalize_cookie)
+    credential_text(req)
+        .map(normalize_cookie)
+        .filter(|c| !c.is_empty())
 }
 
 pub(super) fn normalize_cookie(raw: &str) -> String {
@@ -250,7 +263,9 @@ pub(super) fn upsert_pair(pairs: &mut Vec<(String, String)>, k: &str, v: &str) {
 pub(super) fn cookie_value<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
     for part in cookie.split(';') {
         let part = part.trim();
-        let (k, v) = part.split_once('=')?;
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
         if k.trim() == name {
             let v = v.trim();
             if !v.is_empty() {

@@ -27,9 +27,19 @@ use feedbot_core::options::{OptionDef, OptionDefault, OptionKind, OptionSpec, Op
 use feedbot_core::{Present, SiteMeta};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 use url::Url;
 
 use feedbot_site_common::{rewrite_host, select_pages};
+
+const X_REWRITE_HOSTS: &[&str] = &[
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "mobile.twitter.com",
+    "m.twitter.com",
+    "www.twitter.com",
+];
 
 const SPEC: OptionSpec = OptionSpec {
     options: &[
@@ -83,8 +93,8 @@ impl Default for XQueryIds {
 
 pub struct XExtractor {
     auth: XAuth,
-    /// Lowercased screen name → user id, for profile subscriptions.
-    user_ids: Mutex<HashMap<String, String>>,
+    /// Lowercased screen name → (user id, cached instant), for profile subscriptions.
+    user_ids: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 impl XExtractor {
@@ -95,7 +105,7 @@ impl XExtractor {
         }
     }
 
-    fn lock_user_ids(&self) -> MutexGuard<'_, HashMap<String, String>> {
+    fn lock_user_ids(&self) -> MutexGuard<'_, HashMap<String, (String, Instant)>> {
         self.user_ids.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -119,16 +129,7 @@ impl Extractor for XExtractor {
         is_x_host(url) && parse_tweet_id(url).is_some()
     }
     fn rewrite_url(&self, url: &Url) -> Option<Url> {
-        rewrite_host(
-            url,
-            &[
-                "x.com",
-                "mobile.twitter.com",
-                "m.twitter.com",
-                "www.twitter.com",
-            ],
-            "twitter.com",
-        )
+        rewrite_host(url, X_REWRITE_HOSTS, "twitter.com")
     }
     fn present(&self) -> Present {
         Present::Post { origin: "原帖" }
@@ -222,10 +223,8 @@ impl Extractor for XExtractor {
 }
 
 fn is_x_host(url: &Url) -> bool {
-    matches!(
-        url.host_str().unwrap_or(""),
-        "twitter.com" | "www.twitter.com" | "x.com" | "www.x.com" | "mobile.twitter.com"
-    )
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    host == "twitter.com" || X_REWRITE_HOSTS.contains(&host.as_str())
 }
 
 fn parse_tweet_id(url: &Url) -> Option<u64> {
@@ -461,6 +460,7 @@ mod tests {
             "auth_token=aaa; ct0=bbb"
         );
         assert_eq!(cookie_value("auth_token=aaa; ct0=bbb", "ct0"), Some("bbb"));
+        assert_eq!(cookie_value("foo; ct0=abc", "ct0"), Some("abc"));
     }
 
     #[test]
@@ -572,6 +572,10 @@ mod tests {
             "errors": [{ "code": 215, "message": "Bad Authentication data." }]
         });
         assert!(graphql_auth_rejected(&json));
+        let csrf = serde_json::json!({
+            "errors": [{ "code": 353, "message": "This request requires a matching csrf cookie and header." }]
+        });
+        assert!(graphql_auth_rejected(&csrf));
         assert!(!graphql_auth_rejected(&serde_json::json!({ "data": {} })));
     }
 
@@ -742,6 +746,133 @@ mod tests {
             let ext = XExtractor::new(http.clone(), Default::default());
             let err = ext.extract(&http.ctx(), &req).await.unwrap_err();
             assert!(matches!(err, ExtractError::AuthRequired(_)), "{err:?}");
+
+            let http = Arc::new(FakeHttp::new().status(&graphql_route(), 302, ""));
+            let ext = XExtractor::new(http.clone(), Default::default());
+            let err = ext.extract(&http.ctx(), &req).await.unwrap_err();
+            assert!(matches!(err, ExtractError::AuthRequired(_)), "{err:?}");
+            assert!(!http.last(&graphql_route()).follow_redirects);
+        }
+
+        #[tokio::test]
+        async fn auth_check_and_advance_reject_csrf_and_inconclusive_responses() {
+            let user_route = format!(
+                "x.com/i/api/graphql/{}/UserByScreenName",
+                XQueryIds::default().user_by_screen_name
+            );
+            let cred = feedbot_core::auth::Credential {
+                extractor_id: "x".into(),
+                method: feedbot_core::auth::AuthMethod::Cookie,
+                payload: COOKIE.as_bytes().to_vec(),
+                expires_at: None,
+            };
+
+            let csrf_body = serde_json::json!({
+                "errors": [{ "code": 353, "message": "This request requires a matching csrf cookie and header." }]
+            })
+            .to_string();
+            let http = Arc::new(FakeHttp::new().status(&user_route, 403, csrf_body));
+            let ext = XExtractor::new(http, Default::default());
+            let auth = ext.auth().unwrap();
+            assert_eq!(
+                auth.check(&cred).await.unwrap(),
+                feedbot_core::auth::CredentialStatus::Invalid
+            );
+            let mut session = feedbot_core::auth::AuthSession::default();
+            assert!(
+                auth.advance(
+                    &mut session,
+                    feedbot_core::auth::AuthInput::Text(COOKIE.into())
+                )
+                .await
+                .is_err()
+            );
+
+            for status in [404, 500] {
+                let http = Arc::new(FakeHttp::new().status(&user_route, status, ""));
+                let ext = XExtractor::new(http, Default::default());
+                let auth = ext.auth().unwrap();
+                assert_eq!(
+                    auth.check(&cred).await.unwrap(),
+                    feedbot_core::auth::CredentialStatus::Unknown
+                );
+                let mut session = feedbot_core::auth::AuthSession::default();
+                assert!(
+                    auth.advance(
+                        &mut session,
+                        feedbot_core::auth::AuthInput::Text(COOKIE.into())
+                    )
+                    .await
+                    .is_err()
+                );
+            }
+        }
+
+        #[test]
+        fn host_aliases_match_and_rewrite_symmetrically() {
+            let ext = XExtractor::new(
+                feedbot_site_common::testing::no_http(),
+                XQueryIds::default(),
+            );
+            for raw in [
+                "https://www.x.com/foo/status/123",
+                "https://m.twitter.com/foo/status/123",
+                "https://mobile.x.com/foo/status/123",
+            ] {
+                let u = url(raw);
+                assert!(ext.matches(&u), "should match {raw}");
+                let rewritten = ext.rewrite_url(&u).unwrap();
+                assert_eq!(rewritten.host_str(), Some("twitter.com"));
+            }
+        }
+
+        #[test]
+        fn syndication_video_variant_accepts_type_and_src_aliases() {
+            let body: SyndicationTweet = serde_json::from_value(serde_json::json!({
+                "video": {
+                    "variants": [
+                        { "type": "video/mp4", "src": "https://v.twimg.com/alias.mp4", "bitrate": 100 }
+                    ]
+                }
+            }))
+            .unwrap();
+            let tweet = body.into_tweet();
+            assert_eq!(tweet.media.len(), 1);
+            assert_eq!(tweet.media[0].url, "https://v.twimg.com/alias.mp4");
+        }
+
+        #[test]
+        fn graphql_extracts_author_from_core_fallback_and_photo_encodes_query() {
+            let gql = serde_json::json!({
+                "data": { "tweetResult": { "result": {
+                    "__typename": "Tweet",
+                    "core": { "user_results": { "result": {
+                        "core": { "name": "CoreName", "screen_name": "core_user" }
+                    } } },
+                    "legacy": { "full_text": "hello" }
+                } } }
+            });
+            let tweet = tweet_from_graphql(&gql).unwrap();
+            assert_eq!(tweet.name.as_deref(), Some("CoreName"));
+            assert_eq!(tweet.screen_name.as_deref(), Some("core_user"));
+
+            let encoded = rewrite_photo_url(
+                "https://pbs.twimg.com/media/abc?format=jpg&tag=a%20b&name=small",
+                true,
+            )
+            .unwrap();
+            let pairs: Vec<(String, String)> = encoded
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    ("format".into(), "jpg".into()),
+                    ("tag".into(), "a b".into()),
+                    ("name".into(), "orig".into()),
+                ]
+            );
         }
     }
 }

@@ -19,13 +19,13 @@ pub(super) fn parse_target(url: &Url) -> Option<BilibiliTarget> {
     if host == "live.bilibili.com" {
         return segments
             .iter()
-            .find(|s| s.chars().all(|c| c.is_ascii_digit()))
+            .find(|s| is_digits(s))
             .map(|s| BilibiliTarget::Live((*s).to_string()));
     }
     if host == "t.bilibili.com" {
         return segments
             .first()
-            .filter(|id| id.chars().all(|c| c.is_ascii_digit()))
+            .filter(|id| is_digits(id))
             .map(|id| BilibiliTarget::Dynamic((*id).to_string()));
     }
     if !is_bilibili_host(&host) {
@@ -34,7 +34,7 @@ pub(super) fn parse_target(url: &Url) -> Option<BilibiliTarget> {
     for (index, segment) in segments.iter().enumerate() {
         let next = segments.get(index + 1).copied();
         match segment.to_ascii_lowercase().as_str() {
-            "opus" | "dynamic" if next.is_some_and(|id| id.chars().all(|c| c.is_ascii_digit())) => {
+            "opus" | "dynamic" if next.is_some_and(is_digits) => {
                 return Some(BilibiliTarget::Dynamic(next.unwrap().to_string()));
             }
             "video" if next.is_some_and(|id| is_bvid(id) || is_av(id)) => {
@@ -48,9 +48,7 @@ pub(super) fn parse_target(url: &Url) -> Option<BilibiliTarget> {
             }
             "read"
                 if next == Some("mobile")
-                    && segments
-                        .get(index + 2)
-                        .is_some_and(|id| id.chars().all(|c| c.is_ascii_digit())) =>
+                    && segments.get(index + 2).is_some_and(|id| is_digits(id)) =>
             {
                 return Some(BilibiliTarget::Article(segments[index + 2].to_string()));
             }
@@ -58,7 +56,8 @@ pub(super) fn parse_target(url: &Url) -> Option<BilibiliTarget> {
                 let id = url
                     .query_pairs()
                     .find(|(n, _)| n == "id")
-                    .map(|(_, v)| v.into_owned())?;
+                    .map(|(_, v)| v.into_owned())
+                    .filter(|s| is_digits(s))?;
                 return Some(BilibiliTarget::Article(id));
             }
             "read" if next.is_some_and(is_cv) => {
@@ -135,7 +134,7 @@ pub(super) fn is_cv(s: &str) -> bool {
 pub(super) fn av_digits(s: &str) -> Option<String> {
     if is_av(s) {
         Some(s[2..].to_string())
-    } else if s.chars().all(|c| c.is_ascii_digit()) {
+    } else if is_digits(s) {
         Some(s.to_string())
     } else {
         None
@@ -170,14 +169,27 @@ mod tests {
     #[async_trait::async_trait]
     impl HttpClient for ShortLinkHttp {
         async fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, ExtractError> {
-            assert_eq!(request.url.as_str(), SHORT_URL);
             assert!(matches!(request.method, HttpMethod::Head));
-            assert!(request.follow_redirects);
+            assert!(!request.follow_redirects);
+            let mut headers = HeaderMap::new();
+            let status = if request.url.as_str() == SHORT_URL {
+                headers.insert(
+                    http::header::LOCATION,
+                    http::HeaderValue::from_static("https://www.bilibili.com/video/BV1xx411c7mD"),
+                );
+                302
+            } else {
+                assert_eq!(
+                    request.url.as_str(),
+                    "https://www.bilibili.com/video/BV1xx411c7mD"
+                );
+                200
+            };
             Ok(HttpResponse {
-                status: 200,
-                headers: HeaderMap::new(),
+                status,
+                headers,
                 body: Default::default(),
-                final_url: Url::parse("https://www.bilibili.com/video/BV1xx411c7mD").unwrap(),
+                final_url: request.url,
             })
         }
     }
@@ -195,6 +207,23 @@ mod tests {
         assert_eq!(
             parse_target(&target_url),
             Some(BilibiliTarget::Video("BV1xx411c7mD".into()))
+        );
+    }
+
+    #[test]
+    fn rejects_empty_and_non_digit_ids() {
+        assert_eq!(av_digits(""), None);
+        assert_eq!(
+            parse_target(&Url::parse("https://www.bilibili.com/read/mobile?id=").unwrap()),
+            None
+        );
+        assert_eq!(
+            parse_target(&Url::parse("https://www.bilibili.com/read/mobile?id=abc").unwrap()),
+            None
+        );
+        assert_eq!(
+            parse_target(&Url::parse("https://www.bilibili.com/read/mobile?id=42").unwrap()),
+            Some(BilibiliTarget::Article("42".into()))
         );
     }
 }

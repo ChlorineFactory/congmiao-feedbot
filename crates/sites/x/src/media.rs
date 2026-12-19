@@ -55,11 +55,9 @@ pub(super) fn rewrite_photo_url(raw: &str, orig: bool) -> Result<Url, ExtractErr
         if !saw_name {
             next.push(("name".into(), size.to_string()));
         }
-        let encoded = next
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(next.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .finish();
         url.set_query(Some(&encoded));
     } else {
         let mut path = url.path().to_string();

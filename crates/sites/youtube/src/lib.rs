@@ -346,11 +346,8 @@ fn parse_video_id(url: &Url) -> Option<String> {
     let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segs
         .first()
-        .is_some_and(|s| matches!(*s, "shorts" | "playlist" | "channel"))
+        .is_some_and(|s| matches!(*s, "shorts" | "playlist" | "channel") || s.starts_with('@'))
     {
-        return None;
-    }
-    if segs.first().is_some_and(|s| s.starts_with('@')) && segs.get(1) != Some(&"live") {
         return None;
     }
     if host == "youtu.be" || host == "www.youtu.be" {
@@ -362,7 +359,7 @@ fn parse_video_id(url: &Url) -> Option<String> {
     }
     if let Some((_, v)) = url.query_pairs().find(|(k, _)| k == "v") {
         let id = v.into_owned();
-        if is_video_id(&id) && segs.first() != Some(&"shorts") {
+        if is_video_id(&id) {
             return Some(id);
         }
     }
@@ -395,18 +392,37 @@ fn feed_url(url: &Url) -> Option<Url> {
     if is_music_host(url) {
         return None;
     }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if matches!(host.as_str(), "youtu.be" | "www.youtu.be") {
+        return None;
+    }
     let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     match segs.as_slice() {
         ["playlist"] => {
             let list = url.query_pairs().find(|(k, _)| k == "list")?.1;
-            Url::parse(&format!("https://www.youtube.com/playlist?list={list}")).ok()
+            let list = list.trim();
+            if list.is_empty() {
+                return None;
+            }
+            let mut out = Url::parse("https://www.youtube.com/playlist").ok()?;
+            out.query_pairs_mut().append_pair("list", list);
+            Some(out)
         }
-        [handle, ..] if handle.starts_with('@') && handle.len() > 1 => {
+        [handle] | [handle, "videos"] if handle.starts_with('@') && handle.len() > 1 => {
             Url::parse(&format!("https://www.youtube.com/{handle}/videos")).ok()
         }
-        ["channel" | "c" | "user", name, ..] => {
+        [handle, "streams"] if handle.starts_with('@') && handle.len() > 1 => {
+            Url::parse(&format!("https://www.youtube.com/{handle}/streams")).ok()
+        }
+        ["channel" | "c" | "user", name] | ["channel" | "c" | "user", name, "videos"]
+            if !name.is_empty() =>
+        {
             let kind = segs[0];
             Url::parse(&format!("https://www.youtube.com/{kind}/{name}/videos")).ok()
+        }
+        ["channel" | "c" | "user", name, "streams"] if !name.is_empty() => {
+            let kind = segs[0];
+            Url::parse(&format!("https://www.youtube.com/{kind}/{name}/streams")).ok()
         }
         _ => None,
     }
@@ -419,6 +435,7 @@ fn feed_entries(json: &Value) -> Result<Vec<FeedEntry>, ExtractError> {
         .ok_or_else(|| ExtractError::Failed("yt-dlp 未返回播放列表".into()))?;
     entries
         .iter()
+        .filter(|e| e.get("live_status").and_then(Value::as_str) != Some("is_upcoming"))
         .filter_map(|e| e.get("id").and_then(Value::as_str))
         .filter(|id| is_video_id(id))
         .map(|id| {
@@ -441,21 +458,41 @@ fn has_session_cookie(raw: &str) -> bool {
     NAMES.iter().any(|name| cookie_has(raw, name))
 }
 
+fn strip_httponly_prefix(line: &str) -> (&str, bool) {
+    const PREFIX: &str = "#httponly_";
+    if line
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+    {
+        (&line[PREFIX.len()..], true)
+    } else {
+        (line, false)
+    }
+}
+
 fn cookie_has(raw: &str, name: &str) -> bool {
-    for line in raw.split(['\n', '\r', ';']) {
+    for line in raw.lines() {
         let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (rest, is_httponly) = strip_httponly_prefix(line);
+        if is_httponly || !line.starts_with('#') {
+            let cols: Vec<&str> = rest.split('\t').collect();
+            if cols.len() >= 7 && cols[5] == name && !cols[6].is_empty() {
+                return true;
+            }
+        }
         if line.starts_with('#') {
             continue;
         }
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim() == name
-            && !v.trim().is_empty()
-        {
-            return true;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 7 && cols[5] == name && !cols[6].is_empty() {
-            return true;
+        for part in strip_cookie_header(line).split(';') {
+            if let Some((k, v)) = part.trim().split_once('=')
+                && k.trim() == name
+                && !v.trim().is_empty()
+            {
+                return true;
+            }
         }
     }
     false
@@ -471,18 +508,45 @@ fn is_bot_wall(msg: &str) -> bool {
         || t.contains("confirm you’re not a bot")
 }
 
+fn is_transient_ytdlp(msg: &str) -> bool {
+    let t = msg.to_ascii_lowercase();
+    msg.contains("超时")
+        || t.contains("timed out")
+        || t.contains("timeout")
+        || t.contains("http error 5")
+        || t.contains("http error 429")
+        || t.contains("too many requests")
+        || t.contains("connection reset")
+        || t.contains("connection refused")
+        || t.contains("temporary failure in name resolution")
+        || t.contains("unable to download webpage")
+        || t.contains("network is unreachable")
+        || t.contains("tls")
+        || t.contains("eof occurred in violation of protocol")
+}
+
 fn map_ytdlp(err: MediaError) -> ExtractError {
     match err {
         MediaError::MissingYtdlp => ExtractError::Failed("未安装 yt-dlp".into()),
         MediaError::Ytdlp(msg) if is_bot_wall(&msg) => ExtractError::AuthRequired("youtube".into()),
+        MediaError::Ytdlp(msg) if is_transient_ytdlp(&msg) => {
+            ExtractError::Network(truncate_err(&msg))
+        }
         MediaError::Ytdlp(msg) => ExtractError::Failed(truncate_err(&msg)),
         other => ExtractError::Failed(other.to_string()),
     }
 }
 
 fn truncate_err(msg: &str) -> String {
-    let line = msg.lines().find(|l| !l.trim().is_empty()).unwrap_or(msg);
-    let line = line.trim();
+    let line = msg
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            l.get(..6)
+                .is_some_and(|head| head.eq_ignore_ascii_case("ERROR:"))
+        })
+        .or_else(|| msg.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or_else(|| msg.trim());
     if line.chars().count() <= 180 {
         line.to_string()
     } else {
@@ -799,6 +863,9 @@ mod tests {
         assert!(is_bot_wall("Sign in to confirm you’re not a bot"));
         assert!(has_session_cookie("__Secure-1PSID=x"));
         assert!(has_session_cookie("__Secure-3PSID=y"));
+        assert!(has_session_cookie(
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tabc;def"
+        ));
     }
 
     #[test]
@@ -899,7 +966,10 @@ mod tests {
         #[tokio::test]
         async fn channel_feed_lists_uploads_tab() {
             let ytdlp = Arc::new(FakeYtdlp::new(json!({ "entries": [
-                { "id": "jNQXAC9IVRw" }, { "id": "UCnot-a-video-id" }, { "id": "dQw4w9WgXcQ" }
+                { "id": "aaaaaaaaaaa", "live_status": "is_upcoming" },
+                { "id": "jNQXAC9IVRw" },
+                { "id": "UCnot-a-video-id" },
+                { "id": "dQw4w9WgXcQ", "live_status": "was_live" }
             ] })));
             let ext = YoutubeExtractor::new(ytdlp.clone());
             let req = request(
@@ -914,6 +984,51 @@ mod tests {
             assert_eq!(
                 ytdlp.calls()[0].0.as_str(),
                 "https://www.youtube.com/@jawed/videos"
+            );
+        }
+
+        #[test]
+        fn feed_url_validates_host_subpaths_and_playlist_param() {
+            assert_eq!(feed_url(&url("https://youtu.be/playlist?list=PL1")), None);
+            assert_eq!(
+                feed_url(&url("https://www.youtube.com/playlist?list=")),
+                None
+            );
+            assert_eq!(feed_url(&url("https://www.youtube.com/@jawed/about")), None);
+            assert_eq!(
+                feed_url(&url("https://www.youtube.com/@jawed/streams"))
+                    .unwrap()
+                    .as_str(),
+                "https://www.youtube.com/@jawed/streams"
+            );
+            assert_eq!(
+                feed_url(&url(
+                    "https://www.youtube.com/playlist?list=PL1%26extra%3D1"
+                ))
+                .unwrap()
+                .as_str(),
+                "https://www.youtube.com/playlist?list=PL1%26extra%3D1"
+            );
+        }
+
+        #[test]
+        fn map_ytdlp_and_truncate_err_classify_transient_failures() {
+            let timeout = map_ytdlp(MediaError::Ytdlp("超时（300 秒）".into()));
+            assert!(timeout.retryable(), "{timeout:?}");
+
+            let err503 = map_ytdlp(MediaError::Ytdlp(
+                "WARNING: falling back\nERROR: HTTP Error 503: Service Unavailable".into(),
+            ));
+            assert!(err503.retryable(), "{err503:?}");
+            assert!(err503.to_string().contains("ERROR: HTTP Error 503"));
+
+            let private = map_ytdlp(MediaError::Ytdlp(
+                "WARNING: some warning\nERROR: Private video".into(),
+            ));
+            assert!(!private.retryable(), "{private:?}");
+            assert_eq!(
+                private.to_string(),
+                ExtractError::Failed("ERROR: Private video".into()).to_string()
             );
         }
     }

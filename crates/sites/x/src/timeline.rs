@@ -10,6 +10,7 @@ use super::is_x_host;
 use feedbot_core::extract::{ExtractCtx, ExtractError, FeedEntry, HttpRequest};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 use url::Url;
 
 use feedbot_site_common::{is_digits, json_str, parse_url};
@@ -26,6 +27,7 @@ const GQL_MEDIA_TOGGLES: &str = r#"{"withArticlePlainText":false}"#;
 const MEDIA_PAGE: u32 = 20;
 /// Bound on cached screen-name → user-id lookups.
 const USER_ID_CACHE_MAX: usize = 1024;
+const USER_ID_TTL: Duration = Duration::from_secs(6 * 3600);
 
 /// First path segments on x.com that are not profiles.
 const RESERVED: &[&str] = &[
@@ -92,8 +94,14 @@ impl XExtractor {
             &timeline_features(),
             Some(GQL_MEDIA_TOGGLES),
         )?;
-        let json = graphql_get(ctx, url, cookie).await?;
-        media_entries(&json, &user_id, screen_name)
+        let res = graphql_get(ctx, url, cookie)
+            .await
+            .and_then(|json| media_entries(&json, &user_id, screen_name));
+        if res.is_err() {
+            self.lock_user_ids()
+                .remove(&screen_name.to_ascii_lowercase());
+        }
+        res
     }
 
     async fn user_id(
@@ -103,8 +111,10 @@ impl XExtractor {
         cookie: &str,
     ) -> Result<String, ExtractError> {
         let key = screen_name.to_ascii_lowercase();
-        if let Some(id) = self.lock_user_ids().get(&key) {
-            return Ok(id.clone());
+        if let Some((id, fetched)) = self.lock_user_ids().get(&key).cloned()
+            && fetched.elapsed() < USER_ID_TTL
+        {
+            return Ok(id);
         }
         let variables =
             json!({ "screen_name": screen_name, "withGrokTranslatedBio": false }).to_string();
@@ -121,7 +131,7 @@ impl XExtractor {
         if cache.len() >= USER_ID_CACHE_MAX {
             cache.clear();
         }
-        cache.insert(key, id.clone());
+        cache.insert(key, (id.clone(), Instant::now()));
         Ok(id)
     }
 }
@@ -211,7 +221,7 @@ fn own_media_post(tweet: &Value, user_id: &str) -> Option<u64> {
     }
     let author = json_str(tweet, "/core/user_results/result/rest_id")
         .or_else(|| json_str(legacy, "/user_id_str"));
-    if author.is_some_and(|a| a != user_id) {
+    if author != Some(user_id) {
         return None;
     }
     let has_media = legacy
@@ -419,5 +429,18 @@ mod tests {
                 .contains("Suspended")
         );
         assert!(user_id_from(&json!({ "data": {} })).is_err());
+    }
+
+    #[test]
+    fn own_media_post_rejects_missing_author() {
+        let tweet = json!({
+            "__typename": "Tweet",
+            "rest_id": "999",
+            "legacy": {
+                "id_str": "999",
+                "extended_entities": { "media": [{ "type": "photo" }] }
+            }
+        });
+        assert_eq!(own_media_post(&tweet, "1"), None);
     }
 }

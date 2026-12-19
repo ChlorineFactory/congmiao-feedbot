@@ -38,7 +38,10 @@ pub(super) async fn fetch_graphql_tweet(
         Some(GQL_TWEET_TOGGLES),
     )?;
     let headers = api_headers(cookie)?;
-    let resp = ctx.http.fetch(HttpRequest::get(url, headers)).await?;
+    let resp = ctx
+        .http
+        .fetch(HttpRequest::get(url, headers).without_redirects())
+        .await?;
     tweet_from_graphql(&graphql_json(&resp, "推文不存在或已删除")?)
 }
 
@@ -95,13 +98,14 @@ pub(super) fn graphql_auth_rejected(json: &Value) -> bool {
     };
     errors.iter().any(|err| {
         let code = err.get("code").and_then(Value::as_u64).unwrap_or(0);
-        matches!(code, 32 | 89 | 135 | 215 | 226 | 326)
+        matches!(code, 32 | 89 | 135 | 215 | 226 | 326 | 353)
             || err.get("message").and_then(Value::as_str).is_some_and(|m| {
                 let m = m.to_ascii_lowercase();
                 m.contains("bad authentication")
                     || m.contains("not authorized")
                     || m.contains("could not authenticate")
                     || m.contains("unauthorized")
+                    || m.contains("csrf")
             })
     })
 }
@@ -128,7 +132,9 @@ pub(super) fn tweet_from_graphql(json: &Value) -> Result<Tweet, ExtractError> {
         };
     }
     let legacy = result.get("legacy").unwrap_or(result);
-    let user = result.pointer("/core/user_results/result/legacy");
+    let user_result = result.pointer("/core/user_results/result");
+    let user_legacy = user_result.and_then(|u| u.get("legacy"));
+    let user_core = user_result.and_then(|u| u.get("core"));
     let extended_media = legacy.pointer("/extended_entities/media");
     let entity_media = legacy.pointer("/entities/media");
     let has_attachments = [extended_media, entity_media]
@@ -146,12 +152,14 @@ pub(super) fn tweet_from_graphql(json: &Value) -> Result<Tweet, ExtractError> {
             .or_else(|| json_str(legacy, "/full_text"))
             .or_else(|| json_str(legacy, "/text"))
             .map(str::to_string),
-        name: user
+        name: user_legacy
             .and_then(|u| u.get("name"))
+            .or_else(|| user_core.and_then(|u| u.get("name")))
             .and_then(Value::as_str)
             .map(str::to_string),
-        screen_name: user
+        screen_name: user_legacy
             .and_then(|u| u.get("screen_name"))
+            .or_else(|| user_core.and_then(|u| u.get("screen_name")))
             .and_then(Value::as_str)
             .map(str::to_string),
         nsfw: legacy

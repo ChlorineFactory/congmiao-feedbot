@@ -41,18 +41,7 @@ pub(super) fn dynamic_from_item(
     let pictures = pictures_from_dynamic(source_dynamic);
     if is_forward {
         let origin_author = author_name(source_item);
-        let origin = if text.is_empty() {
-            "原动态已删除或不可见".into()
-        } else if origin_author.is_empty() {
-            text.clone()
-        } else {
-            format!("转发自 {origin_author}：\n{text}")
-        };
-        text = if outer_text.is_empty() {
-            origin
-        } else {
-            format!("{outer_text}\n\n{origin}")
-        };
+        text = format_forward_text(&outer_text, &origin_author, &text);
     }
     let mut items = photos_from_urls(source_id, &pictures, headers);
     if items.is_empty()
@@ -88,12 +77,40 @@ pub(super) fn dynamic_from_item(
     })
 }
 
-pub(super) fn apply_opus(extracted: &mut Extracted, opus: OpusProjection) {
+fn format_forward_text(outer_text: &str, origin_author: &str, origin_text: &str) -> String {
+    let origin = if origin_text.is_empty() {
+        "原动态已删除或不可见".into()
+    } else if origin_author.is_empty() {
+        origin_text.to_string()
+    } else {
+        format!("转发自 {origin_author}：\n{origin_text}")
+    };
+    if outer_text.is_empty() {
+        origin
+    } else {
+        format!("{outer_text}\n\n{origin}")
+    }
+}
+
+pub(super) fn apply_opus(extracted: &mut Extracted, opus: OpusProjection, item: &Value) {
     if !opus.title.is_empty() {
         extracted.title = Some(opus.title);
     }
     if !opus.text.is_empty() {
-        extracted.description = Some(opus.text);
+        let is_forward = json_str(item, "/type") == Some("DYNAMIC_TYPE_FORWARD")
+            || item.get("orig").is_some_and(|v| !v.is_null());
+        if is_forward {
+            let outer_dynamic = item
+                .pointer("/modules/module_dynamic")
+                .unwrap_or(&Value::Null);
+            let outer_text = dynamic_text(outer_dynamic);
+            let source_item = item.get("orig").filter(|v| !v.is_null()).unwrap_or(item);
+            let origin_author = author_name(source_item);
+            extracted.description =
+                Some(format_forward_text(&outer_text, &origin_author, &opus.text));
+        } else {
+            extracted.description = Some(opus.text);
+        }
     }
     if !opus.pictures.is_empty()
         && let Ok(headers) = media_headers(None)
@@ -332,10 +349,70 @@ pub(super) fn normalize_asset(value: &str) -> Option<String> {
         return None;
     }
     if value.starts_with("//") {
-        return Some(format!("https:{value}"));
+        let candidate = format!("https:{value}");
+        return Url::parse(&candidate).ok().map(String::from);
     }
-    if let Some(stripped) = value.strip_prefix("http://") {
-        return Some(format!("https://{stripped}"));
+    if value.starts_with("http://") {
+        let mut url = Url::parse(value).ok()?;
+        if url.port() == Some(80) {
+            let _ = url.set_port(None);
+        }
+        url.set_scheme("https").ok()?;
+        return Some(url.into());
     }
-    value.starts_with("https://").then(|| value.to_string())
+    value
+        .starts_with("https://")
+        .then(|| Url::parse(value).ok().map(String::from))
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_asset_upgrades_http_and_drops_port_80() {
+        assert_eq!(
+            normalize_asset("http://i0.hdslb.com:80/a.jpg").as_deref(),
+            Some("https://i0.hdslb.com/a.jpg")
+        );
+        assert_eq!(
+            normalize_asset("//i0.hdslb.com/b.jpg").as_deref(),
+            Some("https://i0.hdslb.com/b.jpg")
+        );
+    }
+
+    #[test]
+    fn apply_opus_preserves_forward_header() {
+        let item = json!({
+            "id_str": "20",
+            "type": "DYNAMIC_TYPE_FORWARD",
+            "modules": {
+                "module_author": { "name": "B" },
+                "module_dynamic": { "desc": { "text": "外层评论" } }
+            },
+            "orig": {
+                "id_str": "10",
+                "modules": {
+                    "module_author": { "name": "原作者" },
+                    "module_dynamic": { "major": { "type": "MAJOR_TYPE_OPUS" } }
+                }
+            }
+        });
+        let mut extracted = dynamic_from_item("20", &item, &HeaderMap::new()).unwrap();
+        apply_opus(
+            &mut extracted,
+            OpusProjection {
+                title: "专栏标题".into(),
+                text: "完整正文".into(),
+                pictures: vec![],
+            },
+            &item,
+        );
+        let desc = extracted.description.unwrap();
+        assert!(desc.contains("外层评论"), "{desc}");
+        assert!(desc.contains("转发自 原作者"), "{desc}");
+        assert!(desc.contains("完整正文"), "{desc}");
+    }
 }

@@ -87,10 +87,10 @@ pub(super) fn audio_from_api(
         nsfw: false,
         ai: false,
         engagement: Engagement::packed(
-            json_u64(song, "/passtime"),
+            json_u64(song, "/statistic/play"),
             None,
             None,
-            json_u64(song, "/comment"),
+            json_u64(song, "/statistic/comment").or_else(|| json_u64(song, "/comment")),
         ),
         items: vec![MediaItem {
             id: format!("au{id}"),
@@ -149,4 +149,42 @@ pub(super) fn article_from_api(
         ),
         items,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn audio_uses_statistic_play_instead_of_passtime() {
+        let song = json!({
+            "data": {
+                "title": "曲目",
+                "uname": "作者",
+                "uid": 1,
+                "passtime": 1_700_000_000u64,
+                "statistic": { "play": 42, "comment": 7 }
+            }
+        });
+        let stream = json!({ "data": { "cdns": ["https://upos.example/a.m4a"] } });
+        let extracted =
+            audio_from_api("12", &song, &stream, HeaderMap::new(), BilibiliCdn::BaseUrl).unwrap();
+        let eng = extracted.engagement.unwrap();
+        assert_eq!(eng.views, Some(42));
+        assert_eq!(eng.comments, Some(7));
+
+        let no_stats = json!({
+            "data": { "title": "曲目", "passtime": 1_700_000_000u64 }
+        });
+        let extracted_no_stats = audio_from_api(
+            "12",
+            &no_stats,
+            &stream,
+            HeaderMap::new(),
+            BilibiliCdn::BaseUrl,
+        )
+        .unwrap();
+        assert!(extracted_no_stats.engagement.is_none());
+    }
 }

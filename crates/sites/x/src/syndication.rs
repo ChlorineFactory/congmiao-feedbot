@@ -237,8 +237,8 @@ pub(super) struct VideoBlock {
 pub(super) struct VideoVariant {
     #[serde(default)]
     pub(super) bitrate: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "type")]
     pub(super) content_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "src")]
     pub(super) url: Option<String>,
 }
