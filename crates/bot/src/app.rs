@@ -3,6 +3,7 @@ use governor::state::keyed::DefaultKeyedStateStore;
 use governor::{Quota, RateLimiter};
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use teloxide::adaptors::throttle::Limits;
 use teloxide::adaptors::{CacheMe, DefaultParseMode, Throttle};
@@ -49,6 +50,9 @@ pub struct Pipeline {
     pub overflow: Arc<dyn OverflowSink>,
 }
 
+pub const TELEGRAM_CLOUD_MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+pub const TELEGRAM_LOCAL_MAX_UPLOAD_BYTES: u64 = 2000 * 1024 * 1024;
+
 /// Download / transcode tooling, cloned into each per-item preparation task.
 #[derive(Clone)]
 pub struct MediaTools {
@@ -57,8 +61,21 @@ pub struct MediaTools {
     pub ytdlp: Arc<dyn Ytdlp>,
     /// Bounds concurrent downloads / transcodes across all jobs.
     pub limit: Arc<Semaphore>,
-    pub max_upload_bytes: u64,
+    pub max_upload_bytes: Arc<AtomicU64>,
     pub max_photo_bytes: u64,
+}
+
+impl MediaTools {
+    pub fn max_upload_bytes(&self) -> u64 {
+        self.max_upload_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Lower the runtime upload cap (e.g. after HTTP 413 from a proxy or
+    /// non-local Bot API). Returns the previous cap if it was lowered.
+    pub fn clamp_max_upload_bytes(&self, limit: u64) -> Option<u64> {
+        let prev = self.max_upload_bytes.fetch_min(limit, Ordering::Relaxed);
+        (prev > limit).then_some(prev)
+    }
 }
 
 impl App {

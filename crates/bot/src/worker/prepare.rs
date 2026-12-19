@@ -19,7 +19,7 @@ const TELEGRAM_PHOTO_MAX_ASPECT: u64 = 20;
 pub(super) fn telegram_photo_max_bytes(tools: &MediaTools) -> u64 {
     TELEGRAM_PHOTO_MAX_BYTES
         .min(tools.max_photo_bytes)
-        .min(tools.max_upload_bytes)
+        .min(tools.max_upload_bytes())
 }
 
 pub(super) async fn prepare_all(
@@ -101,9 +101,9 @@ async fn prepare_one(
         downloader,
         processor: media,
         ytdlp,
-        max_upload_bytes,
         ..
     } = tools;
+    let max_upload_bytes = tools.max_upload_bytes();
     let item_index = idx + 1;
     let mut thumb_url = item.cover.clone();
     let (mut path, mut filename, mut kind) = match item.source {
@@ -191,7 +191,7 @@ async fn prepare_one(
                         audio_only,
                         max_height,
                         cookies,
-                        max_bytes: Some(*max_upload_bytes),
+                        max_bytes: Some(max_upload_bytes),
                     },
                 )
                 .await?;
@@ -254,11 +254,11 @@ async fn prepare_one(
         }
     }
 
-    if matches!(kind, MediaKind::Video | MediaKind::Animation) && size > *max_upload_bytes {
+    if matches!(kind, MediaKind::Video | MediaKind::Animation) && size > max_upload_bytes {
         debug!(
             item_index,
             bytes = size,
-            limit_bytes = *max_upload_bytes,
+            limit_bytes = max_upload_bytes,
             "transcoding media to fit upload limit"
         );
         let tc = dir.join(format!("{idx}_tc.mp4"));
@@ -283,11 +283,11 @@ async fn prepare_one(
         size = file_size(&path).await.unwrap_or(size);
     }
 
-    if size > *max_upload_bytes {
+    if size > max_upload_bytes {
         warn!(
             item_index,
             bytes = size,
-            limit_bytes = *max_upload_bytes,
+            limit_bytes = max_upload_bytes,
             "skipping media over upload limit"
         );
         return Ok(PrepareOutcome::Skip(format!(

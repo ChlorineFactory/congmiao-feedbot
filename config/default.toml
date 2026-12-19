@@ -27,7 +27,9 @@ max_jobs = 4
 [output]
 album_max = 10
 summary_threshold = 20
-max_upload_bytes = 52428800
+# 0 = auto (50 MiB for api.telegram.org / proxies, up to 2000 MiB for local
+# telegram-bot-api; automatically falls back to 50 MiB on HTTP 413).
+max_upload_bytes = 0
 # Photo uploads also respect max_upload_bytes and Telegram's 10,000,000 byte limit.
 max_photo_bytes = 10000000
 # More than summary_threshold items: "chunk" sends every item in albums;

@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use url::Url;
 
@@ -228,7 +229,6 @@ impl AppConfig {
                 "output.summary_threshold",
                 u64::from(self.output.summary_threshold),
             ),
-            ("output.max_upload_bytes", self.output.max_upload_bytes),
             ("output.max_photo_bytes", self.output.max_photo_bytes),
             ("output.max_download_bytes", self.output.max_download_bytes),
             ("ffmpeg.timeout_secs", self.ffmpeg.timeout_secs),
@@ -251,16 +251,36 @@ impl AppConfig {
                 "feed.credential_check_secs",
                 self.feed.credential_check_secs,
             ),
+            ("feed.job_retention_days", self.feed.job_retention_days),
         ];
         if let Some((key, _)) = positive.iter().find(|(_, v)| *v == 0) {
             return Err(format!("配置 {key} 必须大于 0"));
         }
-        if self.telegram.mode == TelegramMode::Polling
-            && self.telegram.request_timeout_secs <= self.telegram.polling.timeout_secs
-        {
-            return Err(
-                "配置 telegram.request_timeout_secs 必须大于 telegram.polling.timeout_secs".into(),
-            );
+        if self.telegram.mode == TelegramMode::Polling {
+            if self.telegram.polling.timeout_secs == 0 {
+                return Err("配置 telegram.polling.timeout_secs 必须大于 0".into());
+            }
+            if self.telegram.request_timeout_secs <= self.telegram.polling.timeout_secs {
+                return Err(
+                    "配置 telegram.request_timeout_secs 必须大于 telegram.polling.timeout_secs"
+                        .into(),
+                );
+            }
+        }
+        if self.telegram.mode == TelegramMode::Webhook {
+            self.webhook_addr()
+                .map_err(|e| format!("配置 telegram.webhook.addr 无效: {e}"))?;
+            let public: Url = self
+                .telegram
+                .webhook
+                .public_url
+                .parse()
+                .map_err(|e| format!("配置 telegram.webhook.public_url 无效: {e}"))?;
+            if !matches!(public.scheme(), "http" | "https")
+                || public.host_str().is_none_or(str::is_empty)
+            {
+                return Err("配置 telegram.webhook.public_url 必须是有效的 http/https 地址".into());
+            }
         }
         if !(2..=10).contains(&self.output.album_max) {
             return Err(format!(
@@ -367,7 +387,13 @@ fn load_or_create_master_key(configured: &str, path: &Path) -> anyhow::Result<St
         fs::create_dir_all(parent)
             .map_err(|e| anyhow::anyhow!("创建 {} 失败: {e}", parent.display()))?;
     }
-    write_master_key_file(path, &key)?;
+    if !write_master_key_file(path, &key)? {
+        let existing = fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("读取 {} 失败: {e}", path.display()))?;
+        let existing = existing.trim().to_string();
+        validate_master_key(&existing).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        return Ok(existing);
+    }
     tracing::warn!(
         path = %path.display(),
         "未配置 FEEDBOT__SECRETS__MASTER_KEY，已生成并写入本地文件；请备份此文件，丢失将无法解密已保存的登录凭据"
@@ -381,29 +407,53 @@ fn validate_master_key(key: &str) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-fn write_master_key_file(path: &Path, key: &str) -> anyhow::Result<()> {
-    let tmp = path.with_extension("key.tmp");
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| anyhow::anyhow!("写入 {} 失败: {e}", tmp.display()))?;
-        file.write_all(key.as_bytes())
-            .and_then(|_| file.write_all(b"\n"))
-            .map_err(|e| anyhow::anyhow!("写入 {} 失败: {e}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|e| anyhow::anyhow!("写入 {} 失败: {e}", tmp.display()))?;
-    }
+fn write_master_key_file(path: &Path, key: &str) -> anyhow::Result<bool> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("key.tmp.{}.{seq}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-            .map_err(|e| anyhow::anyhow!("设置 {} 权限失败: {e}", tmp.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    fs::rename(&tmp, path).map_err(|e| anyhow::anyhow!("保存 {} 失败: {e}", path.display()))?;
-    Ok(())
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(key.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(anyhow::anyhow!("写入 {} 失败: {e}", tmp.display()));
+    }
+    let link_res = fs::hard_link(&tmp, path);
+    match link_res {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            if let Err(rename_err) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(anyhow::anyhow!(
+                    "保存 {} 失败: {rename_err}",
+                    path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(anyhow::anyhow!("保存 {} 失败: {e}", path.display()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -536,5 +586,28 @@ mod tests {
         let path = dir.path().join("master.key");
         assert!(load_or_create_master_key("short", &path).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn validation_rejects_zero_polling_timeout_retention_and_bad_webhook_url() {
+        let base: AppConfig = config::Config::builder()
+            .add_source(config::File::with_name("config/default").required(true))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+
+        let mut bad_poll = base.clone();
+        bad_poll.telegram.polling.timeout_secs = 0;
+        assert!(bad_poll.validate().is_err());
+
+        let mut bad_ret = base.clone();
+        bad_ret.feed.job_retention_days = 0;
+        assert!(bad_ret.validate().is_err());
+
+        let mut bad_webhook = base;
+        bad_webhook.telegram.mode = TelegramMode::Webhook;
+        bad_webhook.telegram.webhook.public_url = "ftp://example.com".into();
+        assert!(bad_webhook.validate().is_err());
     }
 }

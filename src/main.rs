@@ -3,14 +3,15 @@ mod config;
 use anyhow::Context;
 use config::{AppConfig, OverflowMode, TelegramMode};
 use feedbot_bot::login::LoginState;
-use feedbot_bot::queue::{JobQueue, recover_unfinished};
+use feedbot_bot::queue::{JobQueue, prepare_recovery, run_recovery};
 use feedbot_bot::transport::{self, Transport};
 use feedbot_bot::worker;
 use feedbot_bot::{
-    Access, App, ChunkedAlbums, MediaTools, OverflowSink, Pipeline, TelegramPublisher,
+    Access, App, ChunkedAlbums, MediaTools, OverflowSink, Pipeline,
+    TELEGRAM_CLOUD_MAX_UPLOAD_BYTES, TELEGRAM_LOCAL_MAX_UPLOAD_BYTES, TelegramPublisher,
     TelegraphOverflow, build_bot, semaphores, user_limiter,
 };
-use feedbot_core::{ExtractCtx, HttpClient, MediaProcessor, Store, Ytdlp};
+use feedbot_core::{ExtractCtx, HttpClient, HttpRequest, MediaProcessor, Store, Ytdlp};
 use feedbot_extractors::{
     BilibiliEndpoints, ExtractorRegistry, ExtractorSites, NeteaseEndpoints, ReqwestClient,
     XQueryIds,
@@ -18,13 +19,16 @@ use feedbot_extractors::{
 use feedbot_feed::{FeedScheduler, FeedSettings};
 use feedbot_media::{Downloader, FfmpegCli, YtdlpCli};
 use feedbot_store::SqliteStore;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use teloxide::dispatching::Dispatcher;
 use teloxide::dispatching::dialogue::InMemStorage;
 use teloxide::prelude::*;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+use url::{Host, Url};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -51,10 +55,27 @@ async fn main() -> anyhow::Result<()> {
         ReqwestClient::new(&cfg.http.user_agent, timeout, connect)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?,
     );
+    let api_kind = detect_telegram_api(http.as_ref(), &api_url).await;
+    let (max_upload_bytes, limit_mode) = resolve_max_upload_bytes(
+        cfg.output.max_upload_bytes,
+        api_kind,
+        cfg.output.max_download_bytes,
+    );
+    let api_endpoint = format_api_endpoint(&api_url);
+    tracing::info!(
+        service = api_kind.as_str(),
+        endpoint = %api_endpoint,
+        max_upload_mib = max_upload_bytes / (1024 * 1024),
+        limit_mode,
+        timeout_secs = cfg.telegram.request_timeout_secs,
+        "configured Telegram Bot API"
+    );
+
     let ytdlp: Arc<dyn Ytdlp> = Arc::new(
         YtdlpCli::new(&cfg.ytdlp.bin)
             .with_download_timeout(Duration::from_secs(cfg.ytdlp.download_timeout_secs))
-            .with_js_runtime(&cfg.ytdlp.js_runtime),
+            .with_js_runtime(&cfg.ytdlp.js_runtime)
+            .with_max_download_bytes(cfg.output.max_download_bytes),
     );
     let registry = Arc::new(ExtractorRegistry::with_sites(ExtractorSites {
         http: http.clone(),
@@ -73,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
             user_by_screen_name: cfg.x.user_by_screen_name.clone(),
             user_media: cfg.x.user_media.clone(),
         },
-        max_upload_bytes: Some(cfg.output.max_upload_bytes),
+        max_upload_bytes: Some(max_upload_bytes),
     }));
     let extract_ctx = ExtractCtx::new(http, ytdlp);
     let downloader = Downloader::build(
@@ -92,13 +113,6 @@ async fn main() -> anyhow::Result<()> {
         Duration::from_secs(cfg.telegram.request_timeout_secs),
     )
     .context("build Telegram client")?;
-    tracing::info!(
-        scheme = api_url.scheme(),
-        host = api_url.host_str().unwrap_or_default(),
-        port = api_url.port_or_known_default(),
-        timeout_secs = cfg.telegram.request_timeout_secs,
-        "configured Telegram Bot API"
-    );
     match cfg.netease.api_base.parse::<url::Url>() {
         Ok(netease_url) => tracing::info!(
             host = netease_url.host_str().unwrap_or_default(),
@@ -140,7 +154,7 @@ async fn main() -> anyhow::Result<()> {
                 processor: media,
                 ytdlp: extract_ctx.ytdlp.clone(),
                 limit: media_limit,
-                max_upload_bytes: cfg.output.max_upload_bytes,
+                max_upload_bytes: Arc::new(AtomicU64::new(max_upload_bytes)),
                 max_photo_bytes: cfg.output.max_photo_bytes,
             },
             extract_ctx: extract_ctx.clone(),
@@ -156,22 +170,33 @@ async fn main() -> anyhow::Result<()> {
     let registering_commands = Instant::now();
     feedbot_bot::commands::install_menu(&bot)
         .await
+        .map_err(redact_telegram_error)
         .context("set_my_commands")?;
     tracing::info!(
+        service = api_kind.as_str(),
+        endpoint = %api_endpoint,
+        max_upload_mib = max_upload_bytes / (1024 * 1024),
+        limit_mode,
         elapsed_ms = registering_commands.elapsed().as_millis(),
-        "Telegram commands registered"
+        "connected to Telegram Bot API and registered commands"
     );
 
+    // Snapshot unfinished jobs before live producers start so new jobs cannot
+    // be recovered twice or mistaken for interrupted uploads.
+    let recovery = prepare_recovery(&app).await;
+
     let cancel = CancellationToken::new();
-    tokio::spawn(worker::run_worker_pool(
+    let worker_handle = tokio::spawn(worker::run_worker_pool(
         app.clone(),
         job_rx,
         cfg.limits.max_jobs,
         cancel.clone(),
     ));
-    // Recovery waits for queue space, so it must not hold up startup.
+    // Recovery waits for queue space, so the send loop runs in the background.
     let recovering = app.clone();
-    tokio::spawn(async move { recover_unfinished(&recovering).await });
+    let cancel_for_recovery = cancel.clone();
+    let recovery_handle =
+        tokio::spawn(async move { run_recovery(&recovering, recovery, cancel_for_recovery).await });
 
     let scheduler = FeedScheduler::new(
         store,
@@ -186,11 +211,11 @@ async fn main() -> anyhow::Result<()> {
             poll_concurrency: cfg.feed.poll_concurrency.max(1),
             poll_timeout: Duration::from_secs(cfg.feed.poll_timeout_secs),
             credential_check_interval: Duration::from_secs(cfg.feed.credential_check_secs),
-            job_retention: Duration::from_secs(cfg.feed.job_retention_days * 86_400),
+            job_retention: Duration::from_secs(cfg.feed.job_retention_days.saturating_mul(86_400)),
             admin_ids: cfg.telegram.admin_ids.clone(),
         },
     );
-    tokio::spawn(scheduler.run(cancel.clone()));
+    let scheduler_handle = tokio::spawn(scheduler.run(cancel.clone()));
 
     let transport = match cfg.telegram.mode {
         TelegramMode::Webhook => Transport::Webhook {
@@ -215,20 +240,69 @@ async fn main() -> anyhow::Result<()> {
     // One signal handler stops the dispatcher and the background loops together.
     let shutdown = dispatcher.shutdown_token();
     let cancel_for_signal = cancel.clone();
+    let dispatch_done = CancellationToken::new();
+    let dispatch_done_for_signal = dispatch_done.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
         tracing::info!("shutting down");
         cancel_for_signal.cancel();
-        if let Ok(done) = shutdown.shutdown() {
-            done.await;
+        loop {
+            match shutdown.shutdown() {
+                Ok(done) => {
+                    done.await;
+                    break;
+                }
+                Err(_) => {
+                    tokio::select! {
+                        _ = dispatch_done_for_signal.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            }
         }
     });
 
-    transport::dispatch(bot, dispatcher, transport)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let dispatch_res = if cancel.is_cancelled() {
+        Ok(())
+    } else {
+        transport::dispatch(bot, dispatcher, transport)
+            .await
+            .map_err(redact_telegram_error)
+    };
+    dispatch_done.cancel();
+    cancel.cancel();
 
-    Ok(())
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        let _ = recovery_handle.await;
+        let _ = scheduler_handle.await;
+        let _ = worker_handle.await;
+    })
+    .await;
+
+    dispatch_res
+}
+
+fn redact_telegram_error(err: teloxide::RequestError) -> anyhow::Error {
+    match err {
+        teloxide::RequestError::Network(source) => {
+            let detail = match Arc::try_unwrap(source) {
+                Ok(inner) => inner.without_url().to_string(),
+                Err(shared) => {
+                    if shared.is_connect() {
+                        "connect error".into()
+                    } else if shared.is_timeout() {
+                        "request timed out".into()
+                    } else if shared.is_body() {
+                        "request/response body error".into()
+                    } else {
+                        "transport error".into()
+                    }
+                }
+            };
+            anyhow::anyhow!("Telegram Bot API network error: {detail}")
+        }
+        other => anyhow::Error::new(other),
+    }
 }
 
 /// Ctrl-C, or SIGTERM from `docker stop`, systemd, and Kubernetes.
@@ -250,6 +324,123 @@ async fn shutdown_signal() {
     tokio::signal::ctrl_c().await.ok();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TelegramApiKind {
+    Cloud,
+    Local,
+    Proxy,
+}
+
+impl TelegramApiKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloud => "telegram-cloud-api",
+            Self::Local => "local-telegram-bot-api",
+            Self::Proxy => "telegram-api-proxy",
+        }
+    }
+}
+
+fn format_api_endpoint(url: &Url) -> String {
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+fn is_official_telegram_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    host == "api.telegram.org" || host.ends_with(".telegram.org")
+}
+
+fn is_local_network_http(url: &Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            let host = lower.trim_end_matches('.');
+            !host.is_empty()
+                && (!host.contains('.')
+                    || host == "localhost"
+                    || host.ends_with(".localhost")
+                    || host.ends_with(".local")
+                    || host.ends_with(".internal"))
+        }
+        Some(Host::Ipv4(ip)) => is_local_ipv4(ip),
+        Some(Host::Ipv6(ip)) => is_local_ipv6(ip),
+        None => false,
+    }
+}
+
+fn is_local_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || is_cgnat
+}
+
+fn is_local_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_ipv4(v4);
+    }
+    ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+}
+
+async fn detect_telegram_api(http: &dyn HttpClient, api_url: &Url) -> TelegramApiKind {
+    if is_official_telegram_host(api_url) {
+        return TelegramApiKind::Cloud;
+    }
+    let mut probe_url = api_url.clone();
+    probe_url.set_path("/");
+    probe_url.set_query(None);
+    probe_url.set_fragment(None);
+    let req = HttpRequest::get(probe_url, Default::default()).without_redirects();
+    if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3), http.fetch(req)).await {
+        if (300..400).contains(&resp.status)
+            && resp
+                .headers
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|loc| loc.to_ascii_lowercase().contains("telegram.org"))
+        {
+            return TelegramApiKind::Proxy;
+        }
+        if resp.status == 404 {
+            let body = String::from_utf8_lossy(&resp.body);
+            if body.contains("\"error_code\":404") || body.contains("\"Not Found\"") {
+                return TelegramApiKind::Local;
+            }
+        }
+    }
+    if is_local_network_http(api_url) {
+        TelegramApiKind::Local
+    } else {
+        TelegramApiKind::Proxy
+    }
+}
+
+fn resolve_max_upload_bytes(
+    configured: u64,
+    kind: TelegramApiKind,
+    max_download_bytes: u64,
+) -> (u64, &'static str) {
+    if configured > 0 {
+        return (configured, "configured");
+    }
+    let bytes = match kind {
+        TelegramApiKind::Local => TELEGRAM_LOCAL_MAX_UPLOAD_BYTES.min(max_download_bytes.max(1)),
+        TelegramApiKind::Cloud | TelegramApiKind::Proxy => TELEGRAM_CLOUD_MAX_UPLOAD_BYTES,
+    };
+    (bytes, "auto")
+}
+
 fn init_tracing(format: &str) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     if format == "json" {
@@ -262,5 +453,48 @@ fn init_tracing(format: &str) {
             .with_env_filter(filter)
             .pretty()
             .init();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telegram_api_heuristics_and_upload_limit_resolution() {
+        assert!(is_official_telegram_host(
+            &Url::parse("https://api.telegram.org").unwrap()
+        ));
+        assert!(!is_official_telegram_host(
+            &Url::parse("http://telegram-bot-api:8081").unwrap()
+        ));
+
+        assert!(is_local_network_http(
+            &Url::parse("http://telegram-bot-api:8081").unwrap()
+        ));
+        assert!(is_local_network_http(
+            &Url::parse("http://127.0.0.1:8081").unwrap()
+        ));
+        assert!(!is_local_network_http(
+            &Url::parse("https://tg-proxy.example.com").unwrap()
+        ));
+
+        let dl = 2 * 1024 * 1024 * 1024;
+        assert_eq!(
+            resolve_max_upload_bytes(0, TelegramApiKind::Cloud, dl),
+            (TELEGRAM_CLOUD_MAX_UPLOAD_BYTES, "auto")
+        );
+        assert_eq!(
+            resolve_max_upload_bytes(0, TelegramApiKind::Proxy, dl),
+            (TELEGRAM_CLOUD_MAX_UPLOAD_BYTES, "auto")
+        );
+        assert_eq!(
+            resolve_max_upload_bytes(0, TelegramApiKind::Local, dl),
+            (TELEGRAM_LOCAL_MAX_UPLOAD_BYTES, "auto")
+        );
+        assert_eq!(
+            resolve_max_upload_bytes(123_456, TelegramApiKind::Local, dl),
+            (123_456, "configured")
+        );
     }
 }
