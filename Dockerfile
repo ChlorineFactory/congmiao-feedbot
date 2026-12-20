@@ -27,14 +27,18 @@ FROM chef AS builder
 # The compiled dependencies must live in an image layer so the GitHub Actions
 # cache can restore them on a new runner.
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --locked -p feedbot --recipe-path recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo chef cook --release --locked -p feedbot --recipe-path recipe.json
 # Only what the compile reads (migrations are embedded by sqlx::migrate!), so
 # edits to docs or config do not invalidate this stage.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates crates
 COPY src src
 COPY migrations migrations
-RUN cargo build --release --locked -p feedbot \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --locked -p feedbot \
     && cp target/release/feedbot /usr/local/bin/feedbot
 
 FROM debian:${DEBIAN_RELEASE}-slim AS ffmpeg
@@ -103,7 +107,7 @@ RUN set -eu; \
     echo "${qjs_sum}  qjs" | sha256sum -c -; \
     chmod 0755 yt-dlp qjs
 
-FROM debian:${DEBIAN_RELEASE}-slim
+FROM debian:${DEBIAN_RELEASE}-slim AS runtime-base
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libdav1d7 libx264-164 \
     && rm -rf /var/lib/apt/lists/* \
@@ -112,7 +116,6 @@ RUN apt-get update \
     && chown feedbot:feedbot /data
 COPY --from=ffmpeg /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe /usr/local/bin/
 COPY --from=tools /tools/yt-dlp /tools/qjs /usr/local/bin/
-COPY --from=builder /usr/local/bin/feedbot /usr/local/bin/feedbot
 WORKDIR /app
 COPY config /app/config
 # The database and the generated master.key live in /data; see README on
@@ -124,3 +127,12 @@ VOLUME ["/data"]
 EXPOSE 8080
 USER feedbot
 ENTRYPOINT ["feedbot"]
+
+# Fast CI/release target: reuses a prebuilt Linux binary without compiling Rust inside Docker.
+FROM runtime-base AS prebuilt
+ARG BIN_PATH=dist/feedbot
+COPY --chmod=0755 ${BIN_PATH} /usr/local/bin/feedbot
+
+# Default standalone target for local `docker build .`.
+FROM runtime-base AS final
+COPY --from=builder /usr/local/bin/feedbot /usr/local/bin/feedbot

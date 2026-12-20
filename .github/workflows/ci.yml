@@ -32,23 +32,50 @@ jobs:
 
   # The image's ffmpeg is built with an explicit component list; the smoke
   # test fails when the code starts using a component that is not on it.
+  # Only builds `runtime-base` (no Rust compilation), and skips on branch pushes
+  # that do not touch Docker/media tooling. Tag pushes run smoke + publish in release.yml.
   docker:
+    if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check whether Docker runtime inputs changed
+        id: changes
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          before="${{ github.event.before }}"
+          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$before^{commit}" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$before" "${{ github.sha }}" | grep -qE '^(Dockerfile|scripts/image-smoke\.sh|crates/media/|config/|\.github/workflows/ci\.yml)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/setup-buildx-action@v4
+        if: steps.changes.outputs.run == 'true'
       - uses: docker/build-push-action@v7
+        if: steps.changes.outputs.run == 'true'
         with:
           context: .
+          target: runtime-base
           load: true
           tags: feedbot:test
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - run: scripts/image-smoke.sh feedbot:test
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,mode=max,scope=runtime
+      - if: steps.changes.outputs.run == 'true'
+        run: scripts/image-smoke.sh feedbot:test
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
-    needs: [rust, docker]
+    needs: [rust]
     permissions:
       contents: write
       packages: write
