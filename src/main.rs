@@ -175,7 +175,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("registering Telegram commands");
     let registering_commands = Instant::now();
-    feedbot_bot::commands::install_menu(&bot)
+    install_menu_with_retry(&bot, &api_endpoint)
         .await
         .map_err(redact_telegram_error)
         .context("set_my_commands")?;
@@ -400,6 +400,76 @@ fn is_local_ipv6(ip: Ipv6Addr) -> bool {
     ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
 }
 
+const TELEGRAM_STARTUP_WAIT_MAX: Duration = Duration::from_secs(60);
+const TELEGRAM_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn startup_retry_delay(attempt: u32) -> Duration {
+    let secs = 1u64
+        .checked_shl(attempt.saturating_sub(1).min(4))
+        .unwrap_or(5)
+        .min(5);
+    Duration::from_secs(secs)
+}
+
+fn is_transient_startup_error(err: &teloxide::RequestError) -> bool {
+    matches!(
+        err,
+        teloxide::RequestError::Network(_) | teloxide::RequestError::Io(_)
+    )
+}
+
+async fn install_menu_with_retry(
+    bot: &feedbot_bot::TgBot,
+    api_endpoint: &str,
+) -> Result<(), teloxide::RequestError> {
+    let started = Instant::now();
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match feedbot_bot::commands::install_menu(bot).await {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_startup_error(&err) => {
+                let remaining = TELEGRAM_STARTUP_WAIT_MAX.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                let delay = startup_retry_delay(attempt).min(remaining);
+                tracing::warn!(
+                    attempt,
+                    endpoint = %api_endpoint,
+                    retry_in_secs = delay.as_secs(),
+                    "Telegram Bot API not ready for set_my_commands; retrying"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn classify_telegram_probe(resp: &feedbot_core::HttpResponse, api_url: &Url) -> TelegramApiKind {
+    if (300..400).contains(&resp.status)
+        && resp
+            .headers
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|loc| loc.to_ascii_lowercase().contains("telegram.org"))
+    {
+        return TelegramApiKind::Proxy;
+    }
+    if resp.status == 404 {
+        let body = String::from_utf8_lossy(&resp.body);
+        if body.contains("\"error_code\":404") || body.contains("\"Not Found\"") {
+            return TelegramApiKind::Local;
+        }
+    }
+    if is_local_network_http(api_url) {
+        TelegramApiKind::Local
+    } else {
+        TelegramApiKind::Proxy
+    }
+}
+
 async fn detect_telegram_api(http: &dyn HttpClient, api_url: &Url) -> TelegramApiKind {
     if is_official_telegram_host(api_url) {
         return TelegramApiKind::Cloud;
@@ -408,23 +478,32 @@ async fn detect_telegram_api(http: &dyn HttpClient, api_url: &Url) -> TelegramAp
     probe_url.set_path("/");
     probe_url.set_query(None);
     probe_url.set_fragment(None);
-    let req = HttpRequest::get(probe_url, Default::default()).without_redirects();
-    if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3), http.fetch(req)).await {
-        if (300..400).contains(&resp.status)
-            && resp
-                .headers
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|loc| loc.to_ascii_lowercase().contains("telegram.org"))
-        {
-            return TelegramApiKind::Proxy;
+    let endpoint = format_api_endpoint(api_url);
+    let started = Instant::now();
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let req = HttpRequest::get(probe_url.clone(), Default::default()).without_redirects();
+        if let Ok(Ok(resp)) = tokio::time::timeout(TELEGRAM_PROBE_TIMEOUT, http.fetch(req)).await {
+            return classify_telegram_probe(&resp, api_url);
         }
-        if resp.status == 404 {
-            let body = String::from_utf8_lossy(&resp.body);
-            if body.contains("\"error_code\":404") || body.contains("\"Not Found\"") {
-                return TelegramApiKind::Local;
-            }
+        let remaining = TELEGRAM_STARTUP_WAIT_MAX.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            tracing::warn!(
+                endpoint = %endpoint,
+                waited_secs = started.elapsed().as_secs(),
+                "Telegram Bot API probe timed out; falling back to URL heuristic"
+            );
+            break;
         }
+        let delay = startup_retry_delay(attempt).min(remaining);
+        tracing::warn!(
+            attempt,
+            endpoint = %endpoint,
+            retry_in_secs = delay.as_secs(),
+            "waiting for Telegram Bot API to become ready"
+        );
+        tokio::time::sleep(delay).await;
     }
     if is_local_network_http(api_url) {
         TelegramApiKind::Local
@@ -502,6 +581,40 @@ mod tests {
         assert_eq!(
             resolve_max_upload_bytes(123_456, TelegramApiKind::Local, dl),
             (123_456, "configured")
+        );
+
+        assert_eq!(startup_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(startup_retry_delay(2), Duration::from_secs(2));
+        assert_eq!(startup_retry_delay(3), Duration::from_secs(4));
+        assert_eq!(startup_retry_delay(4), Duration::from_secs(5));
+        assert_eq!(startup_retry_delay(10), Duration::from_secs(5));
+
+        let local_resp = feedbot_core::HttpResponse {
+            status: 404,
+            headers: Default::default(),
+            body: br#"{"ok":false,"error_code":404,"description":"Not Found"}"#
+                .to_vec()
+                .into(),
+            final_url: Url::parse("https://tg.example.com/").unwrap(),
+        };
+        assert_eq!(
+            classify_telegram_probe(&local_resp, &Url::parse("https://tg.example.com").unwrap()),
+            TelegramApiKind::Local
+        );
+
+        let mut proxy_resp = feedbot_core::HttpResponse {
+            status: 302,
+            headers: Default::default(),
+            body: Vec::new().into(),
+            final_url: Url::parse("https://tg.example.com/").unwrap(),
+        };
+        proxy_resp.headers.insert(
+            "location",
+            "https://core.telegram.org/bots".parse().unwrap(),
+        );
+        assert_eq!(
+            classify_telegram_probe(&proxy_resp, &Url::parse("https://tg.example.com").unwrap()),
+            TelegramApiKind::Proxy
         );
     }
 }
