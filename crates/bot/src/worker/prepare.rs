@@ -15,6 +15,8 @@ use tracing::{Instrument, debug, warn};
 const TELEGRAM_PHOTO_MAX_BYTES: u64 = 10_000_000;
 const TELEGRAM_PHOTO_MAX_EDGE_SUM: u64 = 10_000;
 const TELEGRAM_PHOTO_MAX_ASPECT: u64 = 20;
+const TELEGRAM_THUMB_MAX_BYTES: u64 = 200_000;
+const TELEGRAM_THUMB_MAX_EDGE: u32 = 320;
 
 pub(super) fn telegram_photo_max_bytes(tools: &MediaTools) -> u64 {
     TELEGRAM_PHOTO_MAX_BYTES
@@ -207,13 +209,38 @@ async fn prepare_one(
 
     let mut thumbnail = None;
     if let Some(url) = thumb_url {
-        let cover = dir.join(format!("{idx}_cover.jpg"));
+        let raw_cover = dir.join(format!("{idx}_cover.raw"));
         if downloader
-            .to_file(&url, &HeaderMap::new(), &cover)
+            .to_file(&url, &HeaderMap::new(), &raw_cover)
             .await
             .is_ok()
         {
-            thumbnail = Some(cover);
+            let thumb_dir = dir.join(format!("thumb-{idx}"));
+            match prepare_thumbnail(
+                &raw_cover,
+                &thumb_dir,
+                media.as_ref(),
+                TELEGRAM_THUMB_MAX_BYTES,
+            )
+            .await
+            {
+                Ok(Some(prepared_thumb)) => {
+                    thumbnail = Some(prepared_thumb);
+                }
+                Ok(None) => {
+                    warn!(
+                        item_index,
+                        "downloaded cover could not be normalized to Telegram thumbnail limits"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        item_index,
+                        cause = media_failure_kind(&error),
+                        "cover thumbnail normalization failed"
+                    );
+                }
+            }
         }
     }
 
@@ -328,7 +355,11 @@ async fn prepare_one(
     };
     if thumbnail.is_none() && kind == MediaKind::Video {
         let thumb = dir.join(format!("{idx}_thumb.jpg"));
-        if media.thumbnail(&path, &thumb).await.is_ok() {
+        if media.thumbnail(&path, &thumb).await.is_ok()
+            && file_size(&thumb)
+                .await
+                .is_ok_and(|s| s > 0 && s <= TELEGRAM_THUMB_MAX_BYTES)
+        {
             thumbnail = Some(thumb);
         }
     }
@@ -417,6 +448,87 @@ async fn prepare_photo(
         }
     }
     Ok(None)
+}
+
+async fn prepare_thumbnail(
+    original: &Path,
+    work_dir: &Path,
+    media: &dyn MediaProcessor,
+    max_bytes: u64,
+) -> Result<Option<PathBuf>, MediaError> {
+    let size = file_size(original).await?;
+    let Some(photo) = media.probe_photo(original).await? else {
+        return Ok(None);
+    };
+    let (long, short) = photo_edges(photo);
+    if short == 0 {
+        return Ok(None);
+    }
+
+    if matches!(photo.format, PhotoFormat::Jpeg)
+        && photo.width <= TELEGRAM_THUMB_MAX_EDGE
+        && photo.height <= TELEGRAM_THUMB_MAX_EDGE
+        && size > 0
+        && size <= max_bytes
+    {
+        if original
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+        {
+            return Ok(Some(original.to_path_buf()));
+        }
+        tokio::fs::create_dir_all(work_dir)
+            .await
+            .map_err(|e| MediaError::Io(e.to_string()))?;
+        let output = work_dir.join("thumb.jpg");
+        tokio::fs::rename(original, &output)
+            .await
+            .map_err(|e| MediaError::Io(e.to_string()))?;
+        return Ok(Some(output));
+    }
+
+    let base_long = long.min(u64::from(TELEGRAM_THUMB_MAX_EDGE));
+    let mut attempts = vec![(base_long, 85_u8), (base_long, 70_u8), (base_long, 50_u8)];
+    for scaled in [base_long * 3 / 4, base_long / 2] {
+        if scaled >= 16 && scaled < base_long {
+            attempts.push((scaled, 65));
+        }
+    }
+
+    tokio::fs::create_dir_all(work_dir)
+        .await
+        .map_err(|e| MediaError::Io(e.to_string()))?;
+    let output = work_dir.join("thumb.jpg");
+    for (target_long, quality) in attempts {
+        let (long_edge, short_edge) = fit_thumb_edges(long, short, target_long);
+        media
+            .encode_photo(
+                original,
+                &output,
+                long_edge,
+                short_edge,
+                PhotoEncoding::Jpeg { quality },
+            )
+            .await?;
+        let encoded_size = file_size(&output).await?;
+        if encoded_size > 0
+            && encoded_size <= max_bytes
+            && let Some(encoded) = media.probe_photo(&output).await?
+            && matches!(encoded.format, PhotoFormat::Jpeg)
+            && encoded.width <= TELEGRAM_THUMB_MAX_EDGE
+            && encoded.height <= TELEGRAM_THUMB_MAX_EDGE
+        {
+            return Ok(Some(output));
+        }
+    }
+    Ok(None)
+}
+
+fn fit_thumb_edges(long: u64, short: u64, target_long: u64) -> (u32, u32) {
+    let long_edge = target_long.clamp(1, u64::from(TELEGRAM_THUMB_MAX_EDGE));
+    let short_edge = (short * long_edge / long).clamp(1, long_edge);
+    (long_edge as u32, short_edge as u32)
 }
 
 fn photo_edges(photo: PhotoInfo) -> (u64, u64) {

@@ -57,7 +57,7 @@ ok "yt-dlp finds $FEEDBOT__YTDLP__JS_RUNTIME" \
 ok "remux DASH h264+aac" "$F -i v.m4s -i a.m4s -c copy -movflags +faststart bili.mp4"
 ok "remux flv"           "$F -i durl.flv -c copy -movflags +faststart flv.mp4"
 ok "ffprobe json"        "ffprobe -v quiet -print_format json -show_format -show_streams bili.mp4 | grep -q \"\\\"width\\\": 640\""
-ok "thumbnail"           "$F -ss 0 -i bili.mp4 -vframes 1 -vf \"scale='\''min(320,iw)'\'':-2\" -q:v 3 thumb.jpg"
+ok "thumbnail"           "$F -ss 0.5 -i bili.mp4 -vframes 1 -vf \"thumbnail=n=30,scale='\''min(320,iw)'\'':'\''min(320,ih)'\'':force_original_aspect_ratio=decrease\" -c:v mjpeg -pix_fmt yuvj420p -q:v 4 -update 1 thumb.jpg"
 # Static photo processing.
 portrait_scale="scale='\''if(gte(iw,ih),96,72)'\'':'\''if(gte(iw,ih),72,96)'\'':flags=lanczos"
 ok "resize WebP to JPEG" "$F -i portrait.webp -map 0:v:0 -frames:v 1 -vf \"$portrait_scale\" -c:v mjpeg -pix_fmt yuvj444p -q:v 2 -update 1 photo.jpg"

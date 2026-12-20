@@ -411,6 +411,45 @@ impl MediaProcessor for FfmpegCli {
     async fn thumbnail(&self, input: &Path, output: &Path) -> Result<(), MediaError> {
         let inp = input.to_string_lossy();
         let out = output.to_string_lossy();
+        let duration = self.probe(input).await.ok().and_then(|i| i.duration);
+        let seek = format!("{:.3}", pick_thumbnail_seek_secs(duration));
+        let scale = "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease";
+        let smart_vf = format!("thumbnail=n=30,{scale}");
+        let primary = self
+            .run(
+                &self.ffmpeg,
+                &[
+                    "-v",
+                    "error",
+                    "-nostats",
+                    "-ss",
+                    &seek,
+                    "-i",
+                    inp.as_ref(),
+                    "-vframes",
+                    "1",
+                    "-vf",
+                    &smart_vf,
+                    "-c:v",
+                    "mjpeg",
+                    "-pix_fmt",
+                    "yuvj420p",
+                    "-q:v",
+                    "4",
+                    "-update",
+                    "1",
+                    "-y",
+                    out.as_ref(),
+                ],
+            )
+            .await;
+        if primary.is_ok()
+            && tokio::fs::metadata(output)
+                .await
+                .is_ok_and(|meta| meta.len() > 0)
+        {
+            return Ok(());
+        }
         self.run(
             &self.ffmpeg,
             &[
@@ -424,9 +463,13 @@ impl MediaProcessor for FfmpegCli {
                 "-vframes",
                 "1",
                 "-vf",
-                "scale='min(320,iw)':-2",
+                scale,
+                "-c:v",
+                "mjpeg",
+                "-pix_fmt",
+                "yuvj420p",
                 "-q:v",
-                "3",
+                "4",
                 "-update",
                 "1",
                 "-y",
@@ -673,6 +716,19 @@ pub(crate) fn compute_transcode_bitrates(
     ((video_bps / 1_000).max(1), (audio_bps / 1_000).max(1))
 }
 
+pub(crate) fn pick_thumbnail_seek_secs(duration: Option<Duration>) -> f64 {
+    let Some(secs) = duration.map(|d| d.as_secs_f64()) else {
+        return 1.0;
+    };
+    if !secs.is_finite() || secs < 2.0 {
+        0.0
+    } else if secs < 10.0 {
+        (secs * 0.25).min(2.0)
+    } else {
+        (secs * 0.1).clamp(1.0, 5.0)
+    }
+}
+
 pub(crate) fn compute_transcode_audio_bitrate(max_bytes: u64, duration: Option<Duration>) -> u64 {
     if max_bytes == 0 {
         return 128;
@@ -899,6 +955,21 @@ mod tests {
         assert_eq!(
             compute_transcode_audio_bitrate(50 * 1024 * 1024, Some(Duration::from_secs(30_000))),
             32
+        );
+    }
+
+    #[test]
+    fn thumbnail_seek_skips_black_intro_without_overshooting_short_clips() {
+        assert_eq!(pick_thumbnail_seek_secs(None), 1.0);
+        assert_eq!(
+            pick_thumbnail_seek_secs(Some(Duration::from_millis(1500))),
+            0.0
+        );
+        assert_eq!(pick_thumbnail_seek_secs(Some(Duration::from_secs(4))), 1.0);
+        assert_eq!(pick_thumbnail_seek_secs(Some(Duration::from_secs(15))), 1.5);
+        assert_eq!(
+            pick_thumbnail_seek_secs(Some(Duration::from_secs(120))),
+            5.0
         );
     }
 }

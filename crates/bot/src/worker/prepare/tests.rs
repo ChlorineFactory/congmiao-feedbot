@@ -229,3 +229,61 @@ fn replace_extension_preserves_stem_or_falls_back() {
     assert_eq!(replace_extension(None, "m4a", "audio.m4a"), "audio.m4a");
     assert_eq!(replace_extension(Some(""), "m4a", "audio.m4a"), "audio.m4a");
 }
+
+#[tokio::test]
+async fn compliant_thumbnail_is_kept_without_reencoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    tokio::fs::write(&original, vec![0; 80]).await.unwrap();
+    let media = FakePhotoProcessor::new(jpeg(320, 180), &[]);
+    let out = prepare_thumbnail(&original, &dir.path().join("thumb"), &media, 100)
+        .await
+        .unwrap();
+    assert_eq!(out, Some(dir.path().join("thumb").join("thumb.jpg")));
+    assert!(media.attempts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn oversized_bilibili_cover_is_resized_to_telegram_thumbnail_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    tokio::fs::write(&original, vec![0; 500]).await.unwrap();
+    let media = FakePhotoProcessor::new(jpeg(1920, 1080), &[60]);
+    let out = prepare_thumbnail(&original, &dir.path().join("thumb"), &media, 100)
+        .await
+        .unwrap();
+    assert_eq!(out, Some(dir.path().join("thumb").join("thumb.jpg")));
+    assert!(matches!(
+        media.attempts.lock().unwrap().as_slice(),
+        [(320, 180, PhotoEncoding::Jpeg { quality: 85 })]
+    ));
+}
+
+#[tokio::test]
+async fn webp_portrait_cover_is_transcoded_and_scaled_down_when_over_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    tokio::fs::write(&original, vec![0; 500]).await.unwrap();
+    let media = FakePhotoProcessor::new(
+        PhotoInfo {
+            width: 1080,
+            height: 1920,
+            format: PhotoFormat::Webp,
+            may_have_alpha: false,
+        },
+        &[150, 130, 110, 90],
+    );
+    let out = prepare_thumbnail(&original, &dir.path().join("thumb"), &media, 100)
+        .await
+        .unwrap();
+    assert_eq!(out, Some(dir.path().join("thumb").join("thumb.jpg")));
+    assert!(matches!(
+        media.attempts.lock().unwrap().as_slice(),
+        [
+            (320, 180, PhotoEncoding::Jpeg { quality: 85 }),
+            (320, 180, PhotoEncoding::Jpeg { quality: 70 }),
+            (320, 180, PhotoEncoding::Jpeg { quality: 50 }),
+            (240, 135, PhotoEncoding::Jpeg { quality: 65 }),
+        ]
+    ));
+}

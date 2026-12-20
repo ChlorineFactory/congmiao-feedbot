@@ -72,7 +72,7 @@ RUN ./configure \
       --enable-encoder=libx264,aac,mjpeg,png \
       --enable-parser=h264,hevc,vp8,vp9,av1,aac,aac_latm,mpegaudio,opus,vorbis,flac,mjpeg,png,webp,gif \
       --enable-bsfs \
-      --enable-filter=scale,hflip,vflip,transpose,format,null,anull,aformat,aresample,copy,acopy \
+      --enable-filter=scale,thumbnail,hflip,vflip,transpose,format,null,anull,aformat,aresample,copy,acopy \
     && make -j"$(nproc)" \
     && make install
 
