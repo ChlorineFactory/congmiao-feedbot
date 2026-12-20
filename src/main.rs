@@ -242,6 +242,7 @@ async fn main() -> anyhow::Result<()> {
             app.clone(),
             InMemStorage::<LoginState>::new()
         ])
+        .default_handler(|_| async {})
         .build();
 
     // One signal handler stops the dispatcher and the background loops together.
