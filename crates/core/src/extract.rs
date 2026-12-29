@@ -320,6 +320,12 @@ pub trait Extractor: Send + Sync {
         false
     }
 
+    /// Canonical form of a subscribable source URL (`feed_matches`), used to
+    /// store and de-duplicate subscriptions across equivalent URL shapes.
+    fn rewrite_feed_url(&self, _url: &Url) -> Option<Url> {
+        None
+    }
+
     /// Whether `feed` needs a stored credential; `/sub` refuses without one.
     fn feed_requires_login(&self) -> bool {
         false

@@ -164,6 +164,9 @@ impl Extractor for BilibiliExtractor {
     fn feed_matches(&self, url: &Url) -> bool {
         parse_space(url).is_some()
     }
+    fn rewrite_feed_url(&self, url: &Url) -> Option<Url> {
+        feed::canonical_space_url(url)
+    }
 
     async fn feed(
         &self,

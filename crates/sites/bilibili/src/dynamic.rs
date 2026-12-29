@@ -1,7 +1,8 @@
 //! Dynamics (feed posts) and opus articles.
 
+use super::BilibiliTarget;
 use super::api::media_headers;
-use super::links::parse_https_url;
+use super::links::{is_bvid, parse_https_url, parse_target};
 use feedbot_core::extract::{
     Engagement, ExtractError, Extracted, MediaItem, MediaKind, MediaSource,
 };
@@ -44,18 +45,38 @@ pub(super) fn dynamic_from_item(
         text = format_forward_text(&outer_text, &origin_author, &text);
     }
     let mut items = photos_from_urls(source_id, &pictures, headers);
+    let is_live_card = json_str(source_item, "/type") == Some("DYNAMIC_TYPE_LIVE_RCMD")
+        || source_major.get("live_rcmd").is_some()
+        || source_major.get("live").is_some();
     if items.is_empty()
-        && let Some(cover) = major_cover(source_major).and_then(parse_https_url)
+        && let Some(cover) = major_cover(source_major)
+            .as_deref()
+            .and_then(parse_https_url)
     {
-        items.push(photo_item(source_id, 0, cover, headers));
+        let mut item = photo_item(source_id, 0, cover, headers);
+        if is_live_card {
+            item.id = format!("live_{source_id}");
+        }
+        items.push(item);
     }
+    let canonical_url = if !is_forward && json_str(item, "/type") == Some("DYNAMIC_TYPE_LIVE_RCMD")
+    {
+        live_room_url_from_major(source_major)
+            .and_then(|u| Url::parse(&u).ok())
+            .unwrap_or_else(|| {
+                Url::parse(&format!("https://www.bilibili.com/opus/{id}"))
+                    .expect("valid opus fallback url")
+            })
+    } else {
+        Url::parse(&format!("https://www.bilibili.com/opus/{id}"))
+            .map_err(|e| ExtractError::Failed(e.to_string()))?
+    };
     let author_mid = json_u64(item, "/modules/module_author/mid")
         .or_else(|| json_u64(item, "/modules/module_author/author/mid"))
         .or_else(|| json_u64(item, "/basic/uid"));
     Ok(Extracted {
         extractor_id: "bilibili".into(),
-        canonical_url: Url::parse(&format!("https://www.bilibili.com/opus/{id}"))
-            .map_err(|e| ExtractError::Failed(e.to_string()))?,
+        canonical_url,
         title: (!title.is_empty()).then_some(title),
         author: {
             let n = author_name(item);
@@ -217,10 +238,80 @@ pub(super) fn dynamic_text(dynamic: &Value) -> String {
         .unwrap_or_default()
 }
 
+pub(super) fn live_rcmd_play_info(major: &Value) -> Option<Value> {
+    let rcmd = major.get("live_rcmd")?;
+    if let Some(info) = rcmd.get("live_play_info").filter(|v| v.is_object()) {
+        return Some(info.clone());
+    }
+    let raw = json_str(rcmd, "/content")?;
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    parsed
+        .get("live_play_info")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| parsed.is_object().then_some(parsed))
+}
+
+pub(super) fn live_room_url_from_major(major: &Value) -> Option<String> {
+    if let Some(room_id) = json_u64(major, "/live/room_id").or_else(|| json_u64(major, "/live/id"))
+    {
+        return Some(format!("https://live.bilibili.com/{room_id}"));
+    }
+    if let Some(info) = live_rcmd_play_info(major) {
+        if let Some(room_id) = json_u64(&info, "/room_id").or_else(|| json_u64(&info, "/id")) {
+            return Some(format!("https://live.bilibili.com/{room_id}"));
+        }
+        if let Some(url) = json_str(&info, "/link")
+            .or_else(|| json_str(&info, "/jump_url"))
+            .and_then(normalize_asset)
+        {
+            if let Ok(parsed) = Url::parse(&url)
+                && let Some(BilibiliTarget::Live(room)) = parse_target(&parsed)
+            {
+                return Some(format!("https://live.bilibili.com/{room}"));
+            }
+            return Some(url);
+        }
+    }
+    if let Some(url) = json_str(major, "/live/jump_url").and_then(normalize_asset) {
+        if let Ok(parsed) = Url::parse(&url)
+            && let Some(BilibiliTarget::Live(room)) = parse_target(&parsed)
+        {
+            return Some(format!("https://live.bilibili.com/{room}"));
+        }
+        return Some(url);
+    }
+    None
+}
+
+pub(super) fn video_url_from_major(major: &Value) -> Option<String> {
+    if let Some(bvid) = json_str(major, "/archive/bvid")
+        .or_else(|| json_str(major, "/ugc_season/bvid"))
+        .filter(|b| is_bvid(b))
+    {
+        return Some(format!("https://www.bilibili.com/video/{bvid}"));
+    }
+    for pointer in ["/archive/jump_url", "/ugc_season/jump_url"] {
+        if let Some(url) = json_str(major, pointer).and_then(normalize_asset)
+            && let Ok(parsed) = Url::parse(&url)
+            && let Some(BilibiliTarget::Video(id)) = parse_target(&parsed)
+        {
+            return Some(format!("https://www.bilibili.com/video/{id}"));
+        }
+    }
+    if let Some(aid) =
+        json_u64(major, "/archive/aid").or_else(|| json_u64(major, "/ugc_season/aid"))
+    {
+        return Some(format!("https://www.bilibili.com/video/av{aid}"));
+    }
+    None
+}
+
 pub(super) fn major_title(major: &Value) -> String {
-    [
+    if let Some(title) = [
         "/opus/title",
         "/archive/title",
+        "/ugc_season/title",
         "/pgc/title",
         "/article/title",
         "/music/title",
@@ -230,13 +321,20 @@ pub(super) fn major_title(major: &Value) -> String {
     ]
     .into_iter()
     .find_map(|p| json_str(major, p).filter(|s| !s.is_empty()))
-    .unwrap_or_default()
-    .to_string()
+    {
+        return title.to_string();
+    }
+    live_rcmd_play_info(major)
+        .as_ref()
+        .and_then(|info| json_str(info, "/title").filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+        .to_string()
 }
 
-pub(super) fn major_cover(major: &Value) -> Option<&str> {
-    [
+pub(super) fn major_cover(major: &Value) -> Option<String> {
+    if let Some(cover) = [
         "/archive/cover",
+        "/ugc_season/cover",
         "/pgc/cover",
         "/article/cover",
         "/article/covers/0",
@@ -246,7 +344,16 @@ pub(super) fn major_cover(major: &Value) -> Option<&str> {
         "/cover",
     ]
     .into_iter()
-    .find_map(|p| json_str(major, p))
+    .find_map(|p| json_str(major, p).filter(|s| !s.is_empty()))
+    {
+        return Some(cover.to_string());
+    }
+    live_rcmd_play_info(major).and_then(|info| {
+        json_str(&info, "/cover")
+            .filter(|s| !s.is_empty())
+            .or_else(|| json_str(&info, "/keyframe").filter(|s| !s.is_empty()))
+            .map(str::to_string)
+    })
 }
 
 pub(super) fn pictures_from_dynamic(dynamic: &Value) -> Vec<String> {
@@ -269,19 +376,16 @@ pub(super) fn pictures_from_dynamic(dynamic: &Value) -> Vec<String> {
 }
 
 pub(super) fn embedded_url(major: &Value) -> Option<String> {
-    let archive = major.get("archive").unwrap_or(&Value::Null);
-    if let Some(bvid) = json_str(archive, "/bvid") {
-        return Some(format!("https://www.bilibili.com/video/{bvid}"));
+    if let Some(video) = video_url_from_major(major) {
+        return Some(video);
     }
-    if let Some(aid) = json_u64(archive, "/aid") {
-        return Some(format!("https://www.bilibili.com/video/av{aid}"));
+    if let Some(live) = live_room_url_from_major(major) {
+        return Some(live);
     }
     for pointer in [
-        "/archive/jump_url",
         "/pgc/jump_url",
         "/article/jump_url",
         "/music/jump_url",
-        "/live/jump_url",
         "/common/jump_url",
     ] {
         if let Some(url) = json_str(major, pointer).and_then(normalize_asset) {
@@ -293,10 +397,6 @@ pub(super) fn embedded_url(major: &Value) -> Option<String> {
     }
     if let Some(article_id) = json_u64(major, "/article/id") {
         return Some(format!("https://www.bilibili.com/read/cv{article_id}"));
-    }
-    if let Some(room_id) = json_u64(major, "/live/room_id").or_else(|| json_u64(major, "/live/id"))
-    {
-        return Some(format!("https://live.bilibili.com/{room_id}"));
     }
     None
 }
@@ -414,5 +514,70 @@ mod tests {
         assert!(desc.contains("外层评论"), "{desc}");
         assert!(desc.contains("转发自 原作者"), "{desc}");
         assert!(desc.contains("完整正文"), "{desc}");
+    }
+
+    #[test]
+    fn dynamic_parses_live_rcmd_and_ugc_season() {
+        let live_content = json!({
+            "type": 1,
+            "live_play_info": {
+                "room_id": 778899,
+                "title": "开播啦",
+                "cover": "http://i0.hdslb.com/bfs/live/cover.jpg",
+                "link": "https://live.bilibili.com/778899?broadcast_type=0"
+            }
+        })
+        .to_string();
+        let live_item = json!({
+            "id_str": "901",
+            "type": "DYNAMIC_TYPE_LIVE_RCMD",
+            "modules": {
+                "module_author": { "name": "主播", "mid": 7 },
+                "module_dynamic": {
+                    "major": {
+                        "type": "MAJOR_TYPE_LIVE_RCMD",
+                        "live_rcmd": { "content": live_content }
+                    }
+                }
+            }
+        });
+        let extracted = dynamic_from_item("901", &live_item, &HeaderMap::new()).unwrap();
+        assert_eq!(
+            extracted.canonical_url.as_str(),
+            "https://live.bilibili.com/778899"
+        );
+        assert_eq!(extracted.title.as_deref(), Some("开播啦"));
+        assert_eq!(extracted.items.len(), 1);
+        assert_eq!(extracted.items[0].id, "live_901");
+        assert_eq!(
+            embedded_url(live_item.pointer("/modules/module_dynamic/major").unwrap()).as_deref(),
+            Some("https://live.bilibili.com/778899")
+        );
+
+        let ugc_item = json!({
+            "id_str": "902",
+            "type": "DYNAMIC_TYPE_UGC_SEASON",
+            "modules": {
+                "module_author": { "name": "UP", "mid": 8 },
+                "module_dynamic": {
+                    "major": {
+                        "type": "MAJOR_TYPE_UGC_SEASON",
+                        "ugc_season": {
+                            "aid": "170001",
+                            "title": "合集第3话",
+                            "cover": "https://i0.hdslb.com/bfs/ugc.jpg",
+                            "jump_url": "//www.bilibili.com/video/BV1xx411c7mD/"
+                        }
+                    }
+                }
+            }
+        });
+        let ugc = dynamic_from_item("902", &ugc_item, &HeaderMap::new()).unwrap();
+        assert_eq!(ugc.title.as_deref(), Some("合集第3话"));
+        assert_eq!(ugc.items.len(), 1);
+        assert_eq!(
+            embedded_url(ugc_item.pointer("/modules/module_dynamic/major").unwrap()).as_deref(),
+            Some("https://www.bilibili.com/video/BV1xx411c7mD")
+        );
     }
 }

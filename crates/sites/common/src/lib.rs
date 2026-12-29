@@ -47,6 +47,12 @@ pub fn json_u64(v: &Value, pointer: &str) -> Option<u64> {
     let v = v.pointer(pointer)?;
     v.as_u64()
         .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+        .or_else(|| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| is_digits(s))
+                .and_then(|s| s.parse().ok())
+        })
 }
 
 /// Lenient counter parse: integers, non-negative floats, or `"1,234"` strings.

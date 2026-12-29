@@ -20,8 +20,8 @@ pub(super) fn live_from_room(
         .pointer("/data/anchor_info/base_info")
         .unwrap_or(&Value::Null);
     let cover = json_str(room, "/cover")
-        .or_else(|| json_str(room, "/keyframe"))
         .and_then(parse_https_url)
+        .or_else(|| json_str(room, "/keyframe").and_then(parse_https_url))
         .ok_or_else(|| ExtractError::Failed("直播没有封面".into()))?;
     let uid = json_u64(room, "/uid");
     Ok(Extracted {
@@ -40,7 +40,7 @@ pub(super) fn live_from_room(
         ai: false,
         engagement: Engagement::packed(json_u64(room, "/online"), None, None, None),
         items: vec![MediaItem {
-            id: id.into(),
+            id: format!("live_{id}"),
             kind: MediaKind::Photo,
             source: MediaSource::Direct {
                 url: cover,
@@ -186,5 +186,35 @@ mod tests {
         )
         .unwrap();
         assert!(extracted_no_stats.engagement.is_none());
+    }
+
+    #[test]
+    fn live_room_uses_live_prefixed_item_id_and_falls_back_to_keyframe() {
+        let root = json!({
+            "data": {
+                "room_info": {
+                    "uid": 99,
+                    "title": "直播标题",
+                    "description": "房间简介",
+                    "online": 1234,
+                    "cover": "",
+                    "keyframe": "http://i0.hdslb.com/bfs/live/kf.jpg"
+                },
+                "anchor_info": {
+                    "base_info": { "uname": "主播" }
+                }
+            }
+        });
+        let extracted = live_from_room("12345", &root, &HeaderMap::new()).unwrap();
+        assert_eq!(
+            extracted.canonical_url.as_str(),
+            "https://live.bilibili.com/12345"
+        );
+        assert_eq!(extracted.title.as_deref(), Some("直播标题"));
+        assert_eq!(extracted.author.as_deref(), Some("主播"));
+        assert_eq!(extracted.description.as_deref(), Some("房间简介"));
+        assert_eq!(extracted.engagement.as_ref().unwrap().views, Some(1234));
+        assert_eq!(extracted.items.len(), 1);
+        assert_eq!(extracted.items[0].id, "live_12345");
     }
 }

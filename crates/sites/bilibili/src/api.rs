@@ -158,6 +158,15 @@ impl BilibiliExtractor {
             if extracted.title.as_deref().is_none_or(str::is_empty) {
                 extracted.title = nested.title;
             }
+            if extracted.description.as_deref().is_none_or(str::is_empty) {
+                extracted.description = nested.description;
+            }
+            if (extracted.engagement.is_none()
+                || json_str(&item, "/type") == Some("DYNAMIC_TYPE_LIVE_RCMD"))
+                && nested.engagement.is_some()
+            {
+                extracted.engagement = nested.engagement;
+            }
             if !nested.items.is_empty() {
                 extracted.items = nested.items;
             }
@@ -785,5 +794,177 @@ mod tests {
                 .as_deref()
                 .is_some_and(|d| d.contains("转发评论") && d.contains("转发自 原作者"))
         );
+    }
+
+    #[tokio::test]
+    async fn dynamic_live_rcmd_extracts_room_and_falls_back_to_card_cover() {
+        let live_content = json!({
+            "type": 1,
+            "live_play_info": {
+                "room_id": 654321,
+                "title": "直播间标题",
+                "cover": "https://i0.hdslb.com/bfs/live/card.jpg"
+            }
+        })
+        .to_string();
+        let detail_body = json!({
+            "code": 0,
+            "data": {
+                "item": {
+                    "id_str": "888",
+                    "type": "DYNAMIC_TYPE_LIVE_RCMD",
+                    "modules": {
+                        "module_author": { "name": "主播", "mid": 3 },
+                        "module_stat": { "like": { "count": 0 } },
+                        "module_dynamic": {
+                            "major": {
+                                "type": "MAJOR_TYPE_LIVE_RCMD",
+                                "live_rcmd": { "content": live_content }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let http_ok = Arc::new(
+            base()
+                .json(
+                    "api.bilibili.com/x/polymer/web-dynamic/v1/detail",
+                    detail_body.clone(),
+                )
+                .json(
+                    "api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom",
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "room_info": {
+                                "uid": 3,
+                                "title": "实时直播标题",
+                                "description": "直播简介",
+                                "online": 500,
+                                "cover": "https://i0.hdslb.com/bfs/live/room.jpg"
+                            },
+                            "anchor_info": { "base_info": { "uname": "主播" } }
+                        }
+                    }),
+                ),
+        );
+        let ext_ok = extractor(&http_ok);
+        let req = request(
+            "bilibili",
+            "https://t.bilibili.com/888",
+            OptionValues::new(),
+            None,
+        );
+        let extracted = ext_ok.extract(&http_ok.ctx(), &req).await.unwrap();
+        assert_eq!(
+            extracted.canonical_url.as_str(),
+            "https://live.bilibili.com/654321"
+        );
+        assert_eq!(extracted.title.as_deref(), Some("直播间标题"));
+        assert_eq!(extracted.description.as_deref(), Some("直播简介"));
+        assert_eq!(extracted.engagement.as_ref().unwrap().views, Some(500));
+        assert_eq!(extracted.items.len(), 1);
+        assert_eq!(extracted.items[0].id, "live_654321");
+
+        // When live room API fails, dynamic card cover & title still survive.
+        let http_fallback = Arc::new(
+            base()
+                .json(
+                    "api.bilibili.com/x/polymer/web-dynamic/v1/detail",
+                    detail_body,
+                )
+                .status(
+                    "api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom",
+                    500,
+                    "",
+                ),
+        );
+        let ext_fb = extractor(&http_fallback);
+        let fallback = ext_fb.extract(&http_fallback.ctx(), &req).await.unwrap();
+        assert_eq!(fallback.title.as_deref(), Some("直播间标题"));
+        assert_eq!(fallback.items.len(), 1);
+        assert_eq!(fallback.items[0].id, "live_888");
+    }
+
+    #[tokio::test]
+    async fn forwarded_live_rcmd_preserves_forward_text_and_extracts_live_cover() {
+        let live_content = json!({
+            "type": 1,
+            "live_play_info": {
+                "room_id": 654321,
+                "title": "开播标题",
+                "cover": "https://i0.hdslb.com/bfs/live/card.jpg"
+            }
+        })
+        .to_string();
+        let http = Arc::new(
+            base()
+                .json(
+                    "api.bilibili.com/x/polymer/web-dynamic/v1/detail",
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "item": {
+                                "id_str": "889",
+                                "type": "DYNAMIC_TYPE_FORWARD",
+                                "modules": {
+                                    "module_author": { "name": "转发者", "mid": 1 },
+                                    "module_dynamic": { "desc": { "text": "快来围观" } }
+                                },
+                                "orig": {
+                                    "id_str": "888",
+                                    "type": "DYNAMIC_TYPE_LIVE_RCMD",
+                                    "modules": {
+                                        "module_author": { "name": "主播", "mid": 3 },
+                                        "module_dynamic": {
+                                            "major": {
+                                                "type": "MAJOR_TYPE_LIVE_RCMD",
+                                                "live_rcmd": { "content": live_content }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .json(
+                    "api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom",
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "room_info": {
+                                "uid": 3,
+                                "title": "开播标题",
+                                "cover": "https://i0.hdslb.com/bfs/live/room.jpg"
+                            },
+                            "anchor_info": { "base_info": { "uname": "主播" } }
+                        }
+                    }),
+                ),
+        );
+        let ext = extractor(&http);
+        let req = request(
+            "bilibili",
+            "https://t.bilibili.com/889",
+            OptionValues::new(),
+            None,
+        );
+        let extracted = ext.extract(&http.ctx(), &req).await.unwrap();
+        assert_eq!(
+            extracted.canonical_url.as_str(),
+            "https://www.bilibili.com/opus/889"
+        );
+        assert_eq!(extracted.title.as_deref(), Some("开播标题"));
+        assert!(
+            extracted
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("快来围观"))
+        );
+        assert_eq!(extracted.items.len(), 1);
+        assert_eq!(extracted.items[0].id, "live_654321");
     }
 }
