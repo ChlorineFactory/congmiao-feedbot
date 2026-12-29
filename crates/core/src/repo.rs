@@ -31,8 +31,9 @@ pub trait JobRepo: Send + Sync {
     ) -> Result<bool, StoreError>;
     async fn bump_attempt(&self, id: Uuid) -> Result<(), StoreError>;
     async fn unfinished(&self) -> Result<Vec<Job>, StoreError>;
-    /// Move every non-terminal job of `user_id` to `cancelled`.
-    async fn cancel_for_user(&self, user_id: i64) -> Result<u64, StoreError>;
+    /// Move every non-terminal user-submitted job (`message_id != 0`) of
+    /// `user_id` in `chat_id` to `cancelled`.
+    async fn cancel_for_user(&self, user_id: i64, chat_id: i64) -> Result<u64, StoreError>;
     /// Delete terminal jobs created before `before`.
     async fn prune_finished(&self, before: OffsetDateTime) -> Result<u64, StoreError>;
 }
@@ -139,12 +140,25 @@ pub trait CredentialRepo: Send + Sync {
         scope_id: i64,
         credential: &Credential,
     ) -> Result<(), StoreError>;
-    /// The user's own credential, falling back to the global one.
+    /// The user's own active (non-invalid/expired) credential, falling back to
+    /// the active global one, along with its stored metadata.
+    async fn resolve_entry(
+        &self,
+        extractor_id: &str,
+        user_id: i64,
+    ) -> Result<Option<(StoredCredentialMeta, Credential)>, StoreError>;
+
+    /// The user's own active credential, falling back to the global one.
     async fn resolve(
         &self,
         extractor_id: &str,
         user_id: i64,
-    ) -> Result<Option<Credential>, StoreError>;
+    ) -> Result<Option<Credential>, StoreError> {
+        Ok(self
+            .resolve_entry(extractor_id, user_id)
+            .await?
+            .map(|(_, cred)| cred))
+    }
     async fn delete_credential(
         &self,
         extractor_id: &str,
@@ -198,4 +212,20 @@ pub async fn load_saved_options<S: SettingsRepo + ?Sized>(
         merged.insert(k, v.clone());
     }
     Ok(merged)
+}
+
+/// Saved options for a subscription: personal layer in private chats
+/// (`chat_id == user_id`), chat layer only in groups/channels so the
+/// subscribing admin's personal DM settings stay separate from the group.
+pub async fn load_subscription_options<S: SettingsRepo + ?Sized>(
+    store: &S,
+    extractor_id: &str,
+    user_id: i64,
+    chat_id: i64,
+) -> Result<OptionValues, StoreError> {
+    if chat_id == user_id {
+        store.get_platform(Scope::User, user_id, extractor_id).await
+    } else {
+        store.get_platform(Scope::Chat, chat_id, extractor_id).await
+    }
 }

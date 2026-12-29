@@ -286,12 +286,14 @@ impl JobRepo for SqliteStore {
         rows.iter().map(Self::job_from_row).collect()
     }
 
-    async fn cancel_for_user(&self, user_id: i64) -> Result<u64, StoreError> {
+    async fn cancel_for_user(&self, user_id: i64, chat_id: i64) -> Result<u64, StoreError> {
         let res = sqlx::query(
             "UPDATE jobs SET state = 'cancelled'
-             WHERE user_id = ? AND state NOT IN ('done', 'failed', 'cancelled')",
+             WHERE user_id = ? AND chat_id = ? AND message_id != 0
+               AND state NOT IN ('done', 'failed', 'cancelled')",
         )
         .bind(user_id)
+        .bind(chat_id)
         .execute(&self.pool)
         .await
         .db()?;
@@ -498,7 +500,7 @@ impl SubscriptionRepo for SqliteStore {
     }
 
     async fn list_for_chat(&self, chat_id: i64) -> Result<Vec<Subscription>, StoreError> {
-        let rows = sqlx::query("SELECT * FROM subscriptions WHERE chat_id = ?")
+        let rows = sqlx::query("SELECT * FROM subscriptions WHERE chat_id = ? ORDER BY rowid")
             .bind(chat_id)
             .fetch_all(&self.pool)
             .await
@@ -714,14 +716,15 @@ impl CredentialRepo for SqliteStore {
         Ok(())
     }
 
-    async fn resolve(
+    async fn resolve_entry(
         &self,
         extractor_id: &str,
         user_id: i64,
-    ) -> Result<Option<Credential>, StoreError> {
+    ) -> Result<Option<(StoredCredentialMeta, Credential)>, StoreError> {
         let row = sqlx::query(
             "SELECT * FROM credentials
              WHERE extractor_id = ?
+               AND status NOT IN ('invalid', 'expired')
                AND ((scope = 'user' AND scope_id = ?) OR scope = 'global')
              ORDER BY CASE scope WHEN 'user' THEN 0 ELSE 1 END
              LIMIT 1",
@@ -731,7 +734,8 @@ impl CredentialRepo for SqliteStore {
         .fetch_optional(&self.pool)
         .await
         .db()?;
-        row.map(|row| self.credential_from_row(&row)).transpose()
+        row.map(|row| Ok((Self::meta_from_row(&row)?, self.credential_from_row(&row)?)))
+            .transpose()
     }
 
     async fn delete_credential(
@@ -887,19 +891,72 @@ mod tests {
         let (_dir, s) = store().await;
         let mine = job(7);
         let other = job(8);
-        s.insert_job(&mine).await.unwrap();
-        s.insert_job(&other).await.unwrap();
-        assert_eq!(s.cancel_for_user(7).await.unwrap(), 1);
+        let mut sub_job = job(7);
+        sub_job.message_id = 0;
+        let mut other_chat = job(7);
+        other_chat.chat_id = -100;
+        for j in [&mine, &other, &sub_job, &other_chat] {
+            s.insert_job(j).await.unwrap();
+        }
+        assert_eq!(s.cancel_for_user(7, 1).await.unwrap(), 1);
         // A worker trying to advance the cancelled job is told to stop.
         assert!(
             !s.set_state(mine.id, JobState::Extracting, None)
                 .await
                 .unwrap()
         );
-        let left = s.unfinished().await.unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].id, other.id);
-        assert_eq!(left[0].raw_args, "+sp");
+        let left: Vec<Uuid> = s
+            .unfinished()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(left.len(), 3);
+        assert!(left.contains(&other.id));
+        assert!(left.contains(&sub_job.id));
+        assert!(left.contains(&other_chat.id));
+    }
+
+    #[tokio::test]
+    async fn resolve_skips_invalid_or_expired_personal_credential_and_falls_back_to_global() {
+        let (_dir, s) = store().await;
+        s.save(Scope::Global, 0, &cred("global")).await.unwrap();
+        s.save(Scope::User, 7, &cred("mine")).await.unwrap();
+
+        assert_eq!(
+            s.resolve("pixiv", 7).await.unwrap().unwrap().payload,
+            b"mine"
+        );
+        assert!(
+            s.update_status(
+                "pixiv",
+                Scope::User,
+                7,
+                None,
+                CredentialStatus::Expired,
+                None
+            )
+            .await
+            .unwrap()
+        );
+        let (meta, fallback) = s.resolve_entry("pixiv", 7).await.unwrap().unwrap();
+        assert_eq!(meta.scope, Scope::Global);
+        assert_eq!(fallback.payload, b"global");
+
+        assert!(
+            s.update_status(
+                "pixiv",
+                Scope::Global,
+                0,
+                None,
+                CredentialStatus::Invalid,
+                None
+            )
+            .await
+            .unwrap()
+        );
+        assert!(s.resolve("pixiv", 7).await.unwrap().is_none());
     }
 
     #[tokio::test]

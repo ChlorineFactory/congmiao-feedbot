@@ -8,7 +8,8 @@ use teloxide::utils::html;
 use super::{admin_only, is_private, user_id};
 use crate::app::App;
 use crate::ui::{self, UiCallback};
-use feedbot_core::{Subscription, load_saved_options, split_option_tokens};
+use feedbot_core::{Subscription, load_subscription_options, split_option_tokens};
+use std::ops::Range;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -52,11 +53,7 @@ pub(super) async fn subscribe(
     rest: String,
 ) -> anyhow::Result<()> {
     let (tokens, leftover) = split_option_tokens(&rest);
-    let Some(url) = leftover
-        .iter()
-        .find_map(|t| url::Url::parse(t).ok())
-        .filter(|u| matches!(u.scheme(), "http" | "https"))
-    else {
+    let Some(url) = leftover.iter().find_map(|t| parse_sub_url(t)) else {
         ui::send_page(bot, msg.chat.id, usage_sub(&app.registry), None).await?;
         return Ok(());
     };
@@ -101,7 +98,7 @@ pub(super) async fn subscribe(
         return Ok(());
     }
     // Validate the option text now; it is re-applied to every pushed item.
-    let saved = load_saved_options(app.store.as_ref(), ext.id(), uid, msg.chat.id.0).await?;
+    let saved = load_subscription_options(app.store.as_ref(), ext.id(), uid, msg.chat.id.0).await?;
     if let Err(e) = ext.resolve_options(&saved, &tokens) {
         ui::send_page(
             bot,
@@ -116,10 +113,15 @@ pub(super) async fn subscribe(
         .await?;
         return Ok(());
     }
-    let canonical = app.registry.canonicalize(&url).to_string();
+    let canonical = app.registry.canonicalize_feed(&url).to_string();
     let existing = app.store.list_for_chat(msg.chat.id.0).await?;
     let raw_args = tokens.join(" ");
-    if let Some(dup) = existing.iter().find(|s| s.source_ref == canonical) {
+    if let Some(dup) = existing.iter().find(|s| {
+        s.source_ref == canonical
+            || url::Url::parse(&s.source_ref)
+                .ok()
+                .is_some_and(|u| app.registry.canonicalize_feed(&u).as_str() == canonical)
+    }) {
         if !dup.enabled {
             let new_args = (!raw_args.is_empty()).then_some(raw_args.as_str());
             app.store
@@ -147,7 +149,7 @@ pub(super) async fn subscribe(
             .await?;
             return Ok(());
         }
-        if !raw_args.is_empty() && raw_args != dup.raw_args {
+        if raw_args != dup.raw_args {
             app.store
                 .set_subscription_enabled(
                     dup.id,
@@ -157,17 +159,27 @@ pub(super) async fn subscribe(
                     dup.next_due_at,
                 )
                 .await?;
-            ui::send_page(
-                bot,
-                msg.chat.id,
-                ui::compose(
-                    "已更新订阅参数",
-                    Some("后续推送将使用新的参数。"),
-                    &[
+            let (lead, sections) = if raw_args.is_empty() {
+                (
+                    "已清空附加参数，后续推送将使用默认参数。",
+                    vec![ui::section(
+                        "订阅 id",
+                        &ui::placeholder(&dup.id.to_string()),
+                    )],
+                )
+            } else {
+                (
+                    "后续推送将使用新的参数。",
+                    vec![
                         ui::section("订阅 id", &ui::placeholder(&dup.id.to_string())),
                         ui::section("参数", &ui::placeholder(&raw_args)),
                     ],
-                ),
+                )
+            };
+            ui::send_page(
+                bot,
+                msg.chat.id,
+                ui::compose("已更新订阅参数", Some(lead), &sections),
                 None,
             )
             .await?;
@@ -345,29 +357,62 @@ pub(crate) async fn subs_pages(
     chat_id: i64,
 ) -> anyhow::Result<Vec<(String, Option<InlineKeyboardMarkup>)>> {
     let list = app.store.list_for_chat(chat_id).await?;
+    Ok(subs_pages_from_list(&list))
+}
+
+pub(crate) fn subs_pages_from_list(
+    list: &[Subscription],
+) -> Vec<(String, Option<InlineKeyboardMarkup>)> {
     if list.is_empty() {
-        return Ok(vec![(
+        return vec![(
             ui::compose(
                 "订阅",
                 Some("当前没有订阅。"),
                 &[ui::section("下一步", "/sub 加链接")],
             ),
             None,
-        )]);
+        )];
     }
-    Ok(format_sub_pages_with_controls(
-        "订阅",
-        None,
-        &[],
-        &list,
-        &[ui::section(
-            "取消",
-            &format!(
-                "点击下方按钮，或发送 /unsub {}",
-                ui::placeholder("<订阅id>")
-            ),
-        )],
-    ))
+    let suffix = subs_cancel_section();
+    format_sub_pages_with_controls("订阅", None, &[], list, &[suffix])
+}
+
+pub(crate) fn subs_page_index(list: &[Subscription], target: Uuid) -> Option<usize> {
+    if list.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = list
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format_sub_entry(i + 1, s))
+        .collect();
+    let suffix = subs_cancel_section();
+    sub_page_ranges("订阅", None, &[], &items, &[suffix])
+        .into_iter()
+        .position(|range| list[range].iter().any(|s| s.id == target))
+}
+
+fn subs_cancel_section() -> String {
+    ui::section(
+        "取消",
+        &format!(
+            "点击下方按钮，或发送 /unsub {}",
+            ui::placeholder("<订阅id>")
+        ),
+    )
+}
+
+fn parse_sub_url(raw: &str) -> Option<url::Url> {
+    if let Ok(url) = url::Url::parse(raw) {
+        return matches!(url.scheme(), "http" | "https").then_some(url);
+    }
+    if !raw.contains("://") && raw.contains('.') {
+        let url = url::Url::parse(&format!("https://{raw}")).ok()?;
+        if url.host_str().is_some_and(|h| h.contains('.')) {
+            return Some(url);
+        }
+    }
+    None
 }
 
 fn format_sub_entry(index: usize, s: &Subscription) -> String {
@@ -426,6 +471,44 @@ fn format_sub_pages(
         .collect()
 }
 
+fn sub_page_ranges(
+    heading: &str,
+    lead: Option<&str>,
+    prefix_sections: &[String],
+    items: &[String],
+    suffix_sections: &[String],
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < items.len() {
+        let mut end = start + 1;
+        while end < items.len() && end - start < MAX_SUBS_PER_PAGE {
+            let candidate_body = ui::join_blocks(&items[start..=end]);
+            let mut sections = Vec::new();
+            if ranges.is_empty() {
+                sections.extend_from_slice(prefix_sections);
+            }
+            sections.push(ui::section("本会话订阅", &candidate_body));
+            if end + 1 == items.len() {
+                sections.extend_from_slice(suffix_sections);
+            }
+            let page = ui::compose(
+                heading,
+                if ranges.is_empty() { lead } else { None },
+                &sections,
+            );
+            if crate::caption::utf16_len(&page) <= crate::caption::TEXT_LIMIT {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
 fn format_sub_pages_with_controls(
     heading: &str,
     lead: Option<&str>,
@@ -438,31 +521,11 @@ fn format_sub_pages_with_controls(
         .enumerate()
         .map(|(i, s)| format_sub_entry(i + 1, s))
         .collect();
-    let mut pages = Vec::new();
-    let mut start = 0;
-    while start < items.len() {
-        let mut end = start + 1;
-        while end < items.len() && end - start < MAX_SUBS_PER_PAGE {
-            let candidate_body = ui::join_blocks(&items[start..=end]);
-            let mut sections = Vec::new();
-            if pages.is_empty() {
-                sections.extend_from_slice(prefix_sections);
-            }
-            sections.push(ui::section("本会话订阅", &candidate_body));
-            if end + 1 == items.len() {
-                sections.extend_from_slice(suffix_sections);
-            }
-            let page = ui::compose(
-                heading,
-                if pages.is_empty() { lead } else { None },
-                &sections,
-            );
-            if crate::caption::utf16_len(&page) <= crate::caption::TEXT_LIMIT {
-                end += 1;
-            } else {
-                break;
-            }
-        }
+    let ranges = sub_page_ranges(heading, lead, prefix_sections, &items, suffix_sections);
+    let mut pages = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let start = range.start;
+        let end = range.end;
         let body = ui::join_blocks(&items[start..end]);
         let mut sections = Vec::new();
         if pages.is_empty() {
@@ -485,7 +548,6 @@ fn format_sub_pages_with_controls(
             ),
             sub_controls(&slice),
         ));
-        start = end;
     }
     pages
 }
@@ -518,5 +580,26 @@ mod tests {
         for page in pages {
             assert!(crate::caption::utf16_len(&page) <= crate::caption::TEXT_LIMIT);
         }
+        assert_eq!(subs_page_index(&subs, subs[0].id), Some(0));
+        assert!(subs_page_index(&subs, subs[29].id).is_some_and(|idx| idx >= 1));
+    }
+
+    #[test]
+    fn parse_sub_url_accepts_bare_domains_and_rejects_non_web() {
+        assert_eq!(
+            parse_sub_url("space.bilibili.com/2").unwrap().as_str(),
+            "https://space.bilibili.com/2"
+        );
+        assert_eq!(
+            parse_sub_url("x.com/jack").unwrap().as_str(),
+            "https://x.com/jack"
+        );
+        assert_eq!(
+            parse_sub_url("https://pixiv.net/users/1").unwrap().as_str(),
+            "https://pixiv.net/users/1"
+        );
+        assert!(parse_sub_url("ftp://example.com/feed").is_none());
+        assert!(parse_sub_url("+q:1080").is_none());
+        assert!(parse_sub_url("localhost/feed").is_none());
     }
 }

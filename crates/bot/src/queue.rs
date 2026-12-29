@@ -1,5 +1,5 @@
 use crate::app::App;
-use feedbot_core::{Job, JobState, Store, StoreError, WorkEnqueue};
+use feedbot_core::{FeedItemOrigin, Job, JobState, Store, StoreError, WorkEnqueue};
 use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::sugar::request::RequestReplyExt;
@@ -27,6 +27,8 @@ pub struct QueuedJob {
     pub message_id: i32,
     pub url: Url,
     pub raw_args: String,
+    /// Subscription entry that produced this job, when live-enqueued by `FeedScheduler`.
+    pub feed_origin: Option<FeedItemOrigin>,
 }
 
 impl QueuedJob {
@@ -38,6 +40,25 @@ impl QueuedJob {
             message_id,
             url,
             raw_args,
+            feed_origin: None,
+        }
+    }
+
+    pub fn from_feed(
+        chat_id: i64,
+        user_id: i64,
+        url: Url,
+        raw_args: String,
+        origin: FeedItemOrigin,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            chat_id,
+            user_id,
+            message_id: 0,
+            url,
+            raw_args,
+            feed_origin: Some(origin),
         }
     }
 
@@ -66,6 +87,7 @@ impl From<Job> for QueuedJob {
             message_id: job.message_id,
             url: job.url,
             raw_args: job.raw_args,
+            feed_origin: None,
         }
     }
 }
@@ -190,8 +212,11 @@ impl WorkEnqueue for JobQueue {
         user_id: i64,
         url: Url,
         raw_args: String,
+        origin: FeedItemOrigin,
     ) -> Result<Uuid, StoreError> {
-        self.submit(QueuedJob::new(chat_id, user_id, 0, url, raw_args))
-            .await
+        self.submit(QueuedJob::from_feed(
+            chat_id, user_id, url, raw_args, origin,
+        ))
+        .await
     }
 }

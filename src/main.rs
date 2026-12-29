@@ -213,6 +213,7 @@ async fn main() -> anyhow::Result<()> {
         extract_ctx,
         FeedSettings {
             tick: Duration::from_secs(cfg.feed.tick_secs.max(1)),
+            sub_interval: Duration::from_secs(cfg.feed.sub_interval_secs),
             max_fail_count: cfg.feed.max_fail_count,
             push_limit: cfg.feed.push_limit.max(1),
             poll_concurrency: cfg.feed.poll_concurrency.max(1),

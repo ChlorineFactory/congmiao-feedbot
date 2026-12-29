@@ -136,6 +136,7 @@ async fn handle_callback(
                     .ok();
                 return Ok(());
             };
+            let page_idx = commands::subs_page_index(&list, uuid).unwrap_or(0);
             let next_enabled = !sub.enabled;
             app.store
                 .set_subscription_enabled(
@@ -147,7 +148,7 @@ async fn handle_callback(
                 )
                 .await?;
             let pages = commands::subs_pages(&app, msg.chat.id.0).await?;
-            if let Some((text, kb)) = pages.into_iter().next() {
+            if let Some((text, kb)) = pages.get(page_idx).or_else(|| pages.last()).cloned() {
                 let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
             }
             bot.answer_callback_query(q.id)
@@ -175,10 +176,25 @@ async fn handle_callback(
                     .ok();
                 return Ok(());
             };
+            let before = app.store.list_for_chat(msg.chat.id.0).await?;
+            let page_idx = commands::subs_page_index(&before, uuid);
             let deleted = app.store.delete_subscription(uuid, msg.chat.id.0).await?;
-            let pages = commands::subs_pages(&app, msg.chat.id.0).await?;
-            if let Some((text, kb)) = pages.into_iter().next() {
-                let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
+            let after = app.store.list_for_chat(msg.chat.id.0).await?;
+            if after.is_empty() {
+                if let Some((text, kb)) = commands::subs_pages_from_list(&after).into_iter().next()
+                {
+                    let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
+                }
+            } else {
+                let pages = commands::subs_pages_from_list(&after);
+                if let Some((text, kb)) = page_idx.and_then(|i| pages.get(i)).cloned() {
+                    let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
+                } else if page_idx.is_some_and(|i| i >= pages.len()) {
+                    let text = ui::compose("订阅", Some("本页订阅已全部取消。"), &[]);
+                    let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, None).await;
+                } else if let Some((text, kb)) = pages.into_iter().next() {
+                    let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
+                }
             }
             bot.answer_callback_query(q.id)
                 .text(if deleted {

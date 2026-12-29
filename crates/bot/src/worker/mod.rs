@@ -13,7 +13,10 @@ use deliver::{
 use feedbot_core::extract::{ExtractRequest, Extracted, MediaKind, MediaSource, RequesterInfo};
 use feedbot_core::job::MediaCacheEntry;
 use feedbot_core::options::{OptionSpec, OptionValue, OptionValues, split_option_tokens};
-use feedbot_core::{ExtractError, JobState, MediaError, StoreError, load_saved_options};
+use feedbot_core::{
+    AuthProvider, ExtractError, JobState, MediaError, StoreError, load_saved_options,
+    load_subscription_options,
+};
 use prepare::prepare_all;
 use presence::Presence;
 use std::sync::Arc;
@@ -116,13 +119,103 @@ async fn process_job(
             Err(e) => break e,
         }
     };
+    if let Some(origin) = &job.feed_origin {
+        if matches!(
+            err.downcast_ref::<ExtractError>(),
+            Some(ExtractError::Failed(msg)) if msg == "尚未开播"
+        ) {
+            if app
+                .store
+                .subscription_exists(origin.subscription_id)
+                .await
+                .unwrap_or(false)
+            {
+                let _ = app
+                    .store
+                    .forget_seen(origin.subscription_id, &origin.item_key)
+                    .await;
+            }
+            let _ = app
+                .store
+                .set_state(job.id, JobState::Cancelled, Some("upcoming"))
+                .await;
+            presence.stop().await;
+            return Ok(());
+        }
+        if let Some(ExtractError::AuthRequired(platform_id)) = err.downcast_ref::<ExtractError>() {
+            if let Ok(Some((meta, cred))) = app.store.resolve_entry(platform_id, job.user_id).await
+                && let Some(ext) = app.registry.by_id(platform_id)
+                && let Some(provider) = ext.auth()
+                && let Ok(Ok(status)) = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    AuthProvider::check(provider, &cred),
+                )
+                .await
+                && status.needs_login()
+            {
+                let _ = app
+                    .store
+                    .update_status(
+                        &meta.extractor_id,
+                        meta.scope,
+                        meta.scope_id,
+                        Some(meta.id),
+                        status,
+                        None,
+                    )
+                    .await;
+            }
+            let exists = app
+                .store
+                .subscription_exists(origin.subscription_id)
+                .await
+                .unwrap_or(false);
+            let failure = job_failure_message(&err, attempt);
+            let still_running = app
+                .store
+                .set_state(job.id, JobState::Failed, Some(&failure))
+                .await?;
+            if exists {
+                let _ = app
+                    .store
+                    .forget_seen(origin.subscription_id, &origin.item_key)
+                    .await;
+                let newly_paused = app
+                    .store
+                    .pause_for_login(origin.subscription_id)
+                    .await
+                    .unwrap_or(false);
+                if still_running && newly_paused {
+                    let name = app
+                        .registry
+                        .by_id(platform_id)
+                        .map(|e| e.display_name().to_string())
+                        .unwrap_or_else(|| platform_id.clone());
+                    presence
+                        .fail(&format!(
+                            "订阅推送 {} 需要 {name} 登录，已暂停该订阅。订阅者私聊发送 /login {platform_id} 后会自动恢复并补推。",
+                            job.url
+                        ))
+                        .await;
+                } else {
+                    presence.stop().await;
+                }
+                return Ok(());
+            }
+        }
+    }
     let failure = job_failure_message(&err, attempt);
     let still_running = app
         .store
         .set_state(job.id, JobState::Failed, Some(&failure))
         .await?;
     if still_running {
-        presence.fail(&format!("失败：{failure}")).await;
+        let notice = if job.message_id == 0 {
+            format!("订阅推送失败（{}）：{failure}", job.url)
+        } else {
+            format!("失败：{failure}")
+        };
+        presence.fail(&notice).await;
     } else {
         presence.stop().await;
     }
@@ -226,8 +319,12 @@ async fn run_once(app: &App, job: &QueuedJob, presence: &mut Presence) -> anyhow
     if !leftover.is_empty() {
         warn!("ignored unrecognized option fragments");
     }
-    let saved =
-        load_saved_options(app.store.as_ref(), extractor.id(), job.user_id, job.chat_id).await?;
+    let saved = if job.message_id == 0 {
+        load_subscription_options(app.store.as_ref(), extractor.id(), job.user_id, job.chat_id)
+            .await?
+    } else {
+        load_saved_options(app.store.as_ref(), extractor.id(), job.user_id, job.chat_id).await?
+    };
     let options = extractor.resolve_options(&saved, &tokens)?;
     let credential = app.store.resolve(extractor.id(), job.user_id).await?;
     let has_cred = credential.is_some();

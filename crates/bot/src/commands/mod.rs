@@ -24,7 +24,7 @@ pub(crate) use account::logout_html;
 pub use help::{help_overview, help_platform, help_platform_page, usage_login};
 pub(crate) use set::set_view_page;
 pub use set::usage_set;
-pub(crate) use sub::subs_pages;
+pub(crate) use sub::{subs_page_index, subs_pages, subs_pages_from_list};
 pub use sub::{usage_sub, usage_unsub};
 
 #[derive(BotCommands, Clone, Debug)]
@@ -169,7 +169,10 @@ pub async fn handle(
                 return Ok(());
             };
             // Running jobs notice the cancelled state at their next step.
-            let n = app.store.cancel_for_user(user.id.0 as i64).await?;
+            let n = app
+                .store
+                .cancel_for_user(user.id.0 as i64, msg.chat.id.0)
+                .await?;
             ui::send_page(
                 &bot,
                 msg.chat.id,

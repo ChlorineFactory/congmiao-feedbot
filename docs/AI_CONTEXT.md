@@ -49,26 +49,29 @@ Restart: jobs that were `uploading` are failed (they may have been partly delive
 ## 3. Options (`crates/core/src/options.rs`)
 
 - Tokens: `+flag`, `-flag`, `+name:value`, `-name` (clear), `+list:a,b`, `-list:a`.
-- Effective value: spec defaults < chat layer < user layer < inline tokens (`load_saved_options` + `merge_layers`).
+- Effective value: spec defaults < chat layer < user layer < inline tokens (`load_saved_options` + `merge_layers`) for user-sent links. Subscriptions isolate private and group settings via `load_subscription_options` (personal layer in private chats, chat layer only in groups/channels).
 - `/set` writes one layer with `apply_to_layer`: only the changed keys, no baked-in defaults. In private chats it writes the user layer. In groups it writes the chat layer, which needs chat admin rights or `telegram.admin_ids`.
+- `/cancel` only cancels the caller's user-submitted jobs (`message_id != 0`) in the current `chat_id`, never subscription pushes or jobs in other chats.
 - Cache keys use the fingerprint of options with `affects_output`.
 
 ## 4. Subscriptions (`crates/feed`)
 
-- `/sub <link> [+opts]` accepts links where `registry.match_feed` succeeds (`Extractor::feed_matches`). It stores the canonical URL and `raw_args`, and is due immediately.
-- Every tick runs `store.due(now)`, then `Extractor::feed` (newest first, bounded by `poll_timeout`), then `SeenRepo::insert_if_new` for each entry.
+- `/sub <link> [+opts]` accepts web URLs (including bare `domain/path` shapes shown in help) where `registry.match_feed` succeeds (`Extractor::feed_matches`). It stores the feed-canonical URL (`registry.canonicalize_feed` / `Extractor::rewrite_feed_url`) and `raw_args`, allows updating or clearing `raw_args` on an existing subscription, and is due immediately.
+- Every tick runs `store.due(now)`, then `Extractor::feed` (newest first, bounded by `poll_timeout`), then records unseen entries. The configured `feed.sub_interval_secs` (default 300 s) is used for all polls and backoff.
   - First poll (`cursor` is NULL): only fills the seen set, then sets `cursor = "ready"`.
-  - Later polls: at most `push_limit` new entries are enqueued oldest-first with the subscription's `raw_args`. Older unseen entries are marked seen and skipped.
-- Failures back off exponentially. After `max_fail_count` failures in a row the subscription is disabled and the chat is notified.
+  - Later polls: at most `push_limit` new entries are enqueued oldest-first with the subscription's `raw_args` and `FeedItemOrigin`. Each entry is marked seen after enqueue succeeds; older unseen entries beyond `push_limit` are marked seen only after the batch enqueues.
+- If an entry cannot be enqueued (queue full), the unpushed entries and overflow remain unseen and the subscription is rescheduled in 60 s without counting a failure.
+- If a subscription job fails in the worker with `AuthRequired`, the worker syncs expired credential status, rolls back `seen` via `forget_seen`, pauses the subscription (`pause_for_login`), and notifies the chat once so the item is pushed after `/login`. Upcoming streams (`尚未开播`) also roll back `seen` silently without error spam. Other subscription job failures include the item URL in the failure notice.
+- Failures during polling back off exponentially. After `max_fail_count` failures in a row the subscription is disabled and the chat is notified.
+- When a poll hits `AuthRequired`, the scheduler re-checks (and refreshes if supported) the active credential, updates its stored status immediately, falls back to a valid global credential when a personal one expired, or pauses the subscription until `/login`.
 - Credential checks use `due_for_check(now - credential_check_secs)` and skip rows whose `CredentialStatus::needs_login()` (expired / invalid). A check that is inconclusive (`Unknown` or an error) keeps the status but bumps `last_checked_at`. When a credential starts needing login and cannot be refreshed, one notification goes to the owner (global credentials: `admin_ids`).
-- If an entry cannot be enqueued (queue full), it and the remaining unpushed entries are removed from the seen set again (`forget_seen`). The poll then counts as failed, and those entries are retried on the next poll.
 - Finished jobs older than `job_retention_days` are pruned hourly.
-- Bilibili (`crates/sites/bilibili/src/feed.rs`): `space.bilibili.com/{mid}` polls the space dynamic feed; `/{mid}/video` keeps only `DYNAMIC_TYPE_AV`. The entry key is always the dynamic id. Video dynamics are pushed as `www.bilibili.com/video/{bvid}`, others as `t.bilibili.com/{id}`. Entries are ordered by `pub_ts`, so a pinned dynamic does not count as the newest.
-- X (`crates/sites/x/src/timeline.rs`): `x.com/{user}[/media]` needs a login (`Extractor::feed_requires_login`; `/sub` refuses without a credential for the subscriber). The screen name is resolved to a user id once (in-memory cache), then one `UserMedia` page is read. Every `tweet_results.result` in the response is collected regardless of layout; only the user's own non-retweet posts with media are kept, ordered by tweet id (snowflake ids are time-ordered).
+- Bilibili (`crates/sites/bilibili/src/feed.rs`): `space.bilibili.com/{mid}` polls the space dynamic feed; `/{mid}/video` keeps `DYNAMIC_TYPE_AV` and `DYNAMIC_TYPE_UGC_SEASON`. The entry key is always the dynamic id. Video / UGC season dynamics are pushed as `www.bilibili.com/video/...`, live broadcast dynamics (`DYNAMIC_TYPE_LIVE_RCMD`) as `live.bilibili.com/{room_id}`, and others as `t.bilibili.com/{id}`. `dynamic.rs` also parses `major.live_rcmd` and `major.ugc_season`, and `live_from_room` uses `live_{room_id}` item ids so live covers bypass `media_cache`. Entries are ordered by `pub_ts`, so a pinned dynamic does not count as the newest.
+- X (`crates/sites/x/src/timeline.rs`): `x.com/{user}[/media]` needs a login (`Extractor::feed_requires_login`; `/sub` refuses without an active credential for the subscriber). The screen name is resolved to a user id once (in-memory cache), then one `UserMedia` page is read. Every `tweet_results.result` in the response is collected regardless of layout; only the user's own non-retweet posts with media are kept, ordered by tweet id (snowflake ids are time-ordered).
 
 ## 5. Credentials and login
 
-- Lookup order: user → global (`CredentialRepo::resolve`). `Scope::Chat` credentials are legacy: they are never created or resolved. `/login` always writes the user scope; `/login <p> global` (operators only) writes the global scope. `/logout` follows the same rule.
+- Lookup order: active user → active global (`CredentialRepo::resolve` / `resolve_entry`, skipping `invalid` and `expired` rows). `Scope::Chat` credentials are legacy: they are never created or resolved. `/login` always writes the user scope; `/login <p> global` (operators only) writes the global scope. `/logout` follows the same rule.
 - Payloads are encrypted with ChaCha20-Poly1305; the AAD binds extractor, scope and scope id, so a row cannot be decrypted under another owner.
 - The login dialogue lives in `InMemStorage<LoginState>`. Every command, and every new `/login`, aborts the current session's `CancellationToken`. A QR poller re-checks the token after each poll before it touches the dialogue or saves anything. Poll errors are reported once; the login stops after `QR_POLL_MAX_ERRORS` errors in a row.
 

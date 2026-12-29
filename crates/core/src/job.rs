@@ -97,6 +97,14 @@ pub struct Subscription {
     pub needs_login: bool,
 }
 
+/// Subscription entry that produced a queued job, used to roll back the
+/// seen marker or pause the subscription when extraction cannot proceed yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedItemOrigin {
+    pub subscription_id: Uuid,
+    pub item_key: String,
+}
+
 #[async_trait::async_trait]
 pub trait WorkEnqueue: Send + Sync {
     async fn enqueue_url(
@@ -105,6 +113,7 @@ pub trait WorkEnqueue: Send + Sync {
         user_id: i64,
         url: Url,
         raw_args: String,
+        origin: FeedItemOrigin,
     ) -> Result<Uuid, crate::repo::StoreError>;
 }
 

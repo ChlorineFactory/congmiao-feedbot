@@ -17,7 +17,10 @@ pub use extract::{
     FeedEntry, HttpClient, HttpMethod, HttpRequest, HttpResponse, MediaItem, MediaKind,
     MediaSource, RequesterInfo, Scope, SiteMeta, UgoiraFrame, items_fingerprint,
 };
-pub use job::{Job, JobState, MediaCacheEntry, PublishError, Publisher, Subscription, WorkEnqueue};
+pub use job::{
+    FeedItemOrigin, Job, JobState, MediaCacheEntry, PublishError, Publisher, Subscription,
+    WorkEnqueue,
+};
 pub use media::{
     MediaError, MediaInfo, MediaProcessor, PhotoEncoding, PhotoFormat, PhotoInfo, TranscodeSpec,
     Ytdlp, YtdlpSpec,
@@ -29,5 +32,5 @@ pub use options::{
 pub use present::{Caption, CaptionPage, MediaAction, Present};
 pub use repo::{
     CachedPage, CredentialRepo, JobRepo, MediaCacheRepo, SeenRepo, SettingsRepo, Store, StoreError,
-    StoredCredentialMeta, SubscriptionRepo, load_saved_options,
+    StoredCredentialMeta, SubscriptionRepo, load_saved_options, load_subscription_options,
 };

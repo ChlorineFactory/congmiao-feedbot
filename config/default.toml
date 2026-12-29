@@ -74,7 +74,7 @@ connect_timeout_secs = 10
 [feed]
 tick_secs = 30
 max_fail_count = 8
-sub_interval_secs = 3600
+sub_interval_secs = 300
 push_limit = 10
 # Subscriptions polled at the same time in one tick
 poll_concurrency = 4

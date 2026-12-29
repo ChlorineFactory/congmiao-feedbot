@@ -8,8 +8,8 @@
 use feedbot_core::repo::StoredCredentialMeta;
 use feedbot_core::{
     AuthProvider, CredentialStatus, ExtractCtx, ExtractError, ExtractRequest, Extractor,
-    ExtractorLookup, FeedEntry, Publisher, RequesterInfo, Scope, Store, StoreError, Subscription,
-    WorkEnqueue, split_option_tokens,
+    ExtractorLookup, FeedEntry, FeedItemOrigin, Publisher, RequesterInfo, Scope, Store, StoreError,
+    Subscription, WorkEnqueue, load_subscription_options, split_option_tokens,
 };
 use futures_util::StreamExt;
 use futures_util::stream;
@@ -28,6 +28,8 @@ const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 #[derive(Debug, Clone)]
 pub struct FeedSettings {
     pub tick: Duration,
+    /// Base poll interval applied to subscriptions.
+    pub sub_interval: Duration,
     /// Consecutive failures after which a subscription is disabled.
     pub max_fail_count: i32,
     /// New entries pushed per poll; older unseen entries are marked seen.
@@ -172,12 +174,24 @@ impl FeedScheduler {
         Ok(())
     }
 
+    fn base_interval_secs(&self) -> i64 {
+        i64::try_from(self.settings.sub_interval.as_secs()).unwrap_or(3600)
+    }
+
+    fn min_interval_secs(&self) -> i64 {
+        i64::try_from(self.settings.tick.as_secs().max(1)).unwrap_or(30)
+    }
+
     async fn poll_and_record(&self, sub: &Subscription) -> Result<(), StoreError> {
         let res = self.poll(sub).await;
         let finished_at = OffsetDateTime::now_utc();
         match res {
             Ok(outcome) => {
-                let next_due_at = next_due(finished_at, sub.interval_secs);
+                let next_due_at = next_due(
+                    finished_at,
+                    self.base_interval_secs(),
+                    self.min_interval_secs(),
+                );
                 self.store
                     .mark_ran(sub.id, Some(CURSOR_READY), next_due_at, 0, true)
                     .await?;
@@ -212,7 +226,7 @@ impl FeedScheduler {
                 Ok(())
             }
             Err(PollError::Extract(ExtractError::AuthRequired(_))) => {
-                self.pause_for_login(sub).await
+                self.handle_auth_required(sub, finished_at).await
             }
             Err(PollError::Enqueue(e)) => {
                 warn!(
@@ -221,7 +235,7 @@ impl FeedScheduler {
                     error_kind = store_error_kind(&e),
                     "job queue full; rescheduling subscription without counting failure"
                 );
-                let next_due_at = next_due(finished_at, 60);
+                let next_due_at = next_due(finished_at, 60, self.min_interval_secs());
                 self.store
                     .mark_ran(
                         sub.id,
@@ -268,18 +282,17 @@ impl FeedScheduler {
         }
         // Entries arrive newest first; push the newest few, oldest of them first.
         let push_limit = self.settings.push_limit.max(1);
-        if unseen.len() > push_limit {
+        let overflow = if unseen.len() > push_limit {
             debug!(
                 sub = %sub.id,
                 extractor = %sub.extractor_id,
                 skipped = unseen.len() - push_limit,
                 "subscription push limit reached"
             );
-            let overflow = unseen.split_off(push_limit);
-            for entry in overflow {
-                self.store.insert_if_new(sub.id, &entry.key).await?;
-            }
-        }
+            unseen.split_off(push_limit)
+        } else {
+            Vec::new()
+        };
         unseen.reverse();
         for entry in &unseen {
             self.queue
@@ -288,9 +301,16 @@ impl FeedScheduler {
                     sub.user_id,
                     entry.url.clone(),
                     sub.raw_args.clone(),
+                    FeedItemOrigin {
+                        subscription_id: sub.id,
+                        item_key: entry.key.clone(),
+                    },
                 )
                 .await
                 .map_err(PollError::Enqueue)?;
+            self.store.insert_if_new(sub.id, &entry.key).await?;
+        }
+        for entry in &overflow {
             self.store.insert_if_new(sub.id, &entry.key).await?;
         }
         Ok(Poll::Pushed(unseen.len()))
@@ -302,7 +322,7 @@ impl FeedScheduler {
         sub: &Subscription,
         url: url::Url,
     ) -> Result<Vec<FeedEntry>, PollError> {
-        let saved = feedbot_core::load_saved_options(
+        let saved = load_subscription_options(
             self.store.as_ref(),
             extractor.id(),
             sub.user_id,
@@ -327,6 +347,74 @@ impl FeedScheduler {
             .await
             .map_err(|_| PollError::Timeout)?
             .map_err(PollError::from)
+    }
+
+    /// Re-verify a stored credential after `AuthRequired` so `/accounts` stays
+    /// accurate, refreshing it or falling back to a valid global credential when
+    /// possible before pausing the subscription.
+    async fn handle_auth_required(
+        &self,
+        sub: &Subscription,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        if let Some((meta, cred)) = self
+            .store
+            .resolve_entry(&sub.extractor_id, sub.user_id)
+            .await?
+            && let Some(extractor) = self.extractors.by_id(&sub.extractor_id)
+            && let Some(auth) = extractor.auth()
+            && let Ok(Ok(status)) =
+                tokio::time::timeout(self.settings.poll_timeout, AuthProvider::check(auth, &cred))
+                    .await
+            && status.needs_login()
+        {
+            if let Ok(Ok(Some(fresh))) = tokio::time::timeout(
+                self.settings.poll_timeout,
+                AuthProvider::refresh(auth, &cred),
+            )
+            .await
+            {
+                let _ = self
+                    .store
+                    .update_status(
+                        &meta.extractor_id,
+                        meta.scope,
+                        meta.scope_id,
+                        Some(meta.id),
+                        CredentialStatus::Valid,
+                        Some(&fresh),
+                    )
+                    .await?;
+                self.store
+                    .mark_ran(sub.id, sub.cursor.as_deref(), now, sub.fail_count, true)
+                    .await?;
+                return Ok(());
+            }
+            let _ = self
+                .store
+                .update_status(
+                    &meta.extractor_id,
+                    meta.scope,
+                    meta.scope_id,
+                    Some(meta.id),
+                    status,
+                    None,
+                )
+                .await;
+            if meta.scope == Scope::User
+                && self
+                    .store
+                    .resolve(&sub.extractor_id, sub.user_id)
+                    .await?
+                    .is_some()
+            {
+                self.store
+                    .mark_ran(sub.id, sub.cursor.as_deref(), now, sub.fail_count, true)
+                    .await?;
+                return Ok(());
+            }
+        }
+        self.pause_for_login(sub).await
     }
 
     /// A missing or expired login is not the source's fault: pause without
@@ -363,10 +451,10 @@ impl FeedScheduler {
     ) -> Result<(), StoreError> {
         let fail_count = sub.fail_count.saturating_add(1);
         let enabled = fail_count < self.settings.max_fail_count;
-        let backoff = sub
-            .interval_secs
+        let backoff = self
+            .base_interval_secs()
             .saturating_mul(2i64.pow(fail_count.clamp(0, 6) as u32));
-        let next_due_at = next_due(now, backoff);
+        let next_due_at = next_due(now, backoff, self.min_interval_secs());
         self.store
             .mark_ran(
                 sub.id,
@@ -559,9 +647,10 @@ fn sub_duration_clamped(now: OffsetDateTime, d: Duration) -> OffsetDateTime {
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
-fn next_due(now: OffsetDateTime, secs: i64) -> OffsetDateTime {
+fn next_due(now: OffsetDateTime, secs: i64, min_secs: i64) -> OffsetDateTime {
     const MAX_INTERVAL_SECS: i64 = 30 * 86_400;
-    let clamped = secs.clamp(60, MAX_INTERVAL_SECS);
+    let floor = min_secs.clamp(1, MAX_INTERVAL_SECS);
+    let clamped = secs.clamp(floor, MAX_INTERVAL_SECS);
     now.checked_add(TimeDuration::seconds(clamped))
         .unwrap_or(now)
 }
@@ -570,8 +659,9 @@ fn next_due(now: OffsetDateTime, secs: i64) -> OffsetDateTime {
 mod tests {
     use super::*;
     use feedbot_core::{
-        HttpClient, HttpRequest, HttpResponse, MediaError, PublishError, SeenRepo,
-        SubscriptionRepo, Ytdlp, YtdlpSpec,
+        HttpClient, HttpRequest, HttpResponse, MediaError, OptionDef, OptionKind, OptionSpec,
+        OptionValue, OptionValues, PublishError, SeenRepo, SettingsRepo, SubscriptionRepo, Ytdlp,
+        YtdlpSpec,
     };
     use feedbot_store::SqliteStore;
     use serde_json::Value;
@@ -583,6 +673,17 @@ mod tests {
     const CHAT: i64 = 10;
     const USER: i64 = 20;
 
+    const FAKE_SPEC: OptionSpec = OptionSpec {
+        options: &[OptionDef {
+            name: "sp",
+            aliases: &[],
+            kind: OptionKind::Flag,
+            default: None,
+            affects_output: false,
+            desc: "spoiler",
+        }],
+    };
+
     /// What the fake source returns on the next poll.
     enum Source {
         Entries(Vec<u32>),
@@ -592,6 +693,7 @@ mod tests {
 
     struct FakeExtractor {
         source: Mutex<Source>,
+        last_options: Mutex<Option<OptionValues>>,
     }
 
     #[async_trait::async_trait]
@@ -610,11 +712,15 @@ mod tests {
         fn matches(&self, _url: &Url) -> bool {
             true
         }
+        fn options(&self) -> &'static OptionSpec {
+            &FAKE_SPEC
+        }
         async fn feed(
             &self,
             _ctx: &ExtractCtx,
-            _req: &ExtractRequest,
+            req: &ExtractRequest,
         ) -> Result<Vec<FeedEntry>, ExtractError> {
+            *self.last_options.lock().unwrap() = Some(req.options.clone());
             match &*self.source.lock().unwrap() {
                 // Newest first, like real feeds.
                 Source::Entries(ids) => Ok(ids
@@ -659,6 +765,7 @@ mod tests {
             _user_id: i64,
             url: Url,
             _raw_args: String,
+            _origin: FeedItemOrigin,
         ) -> Result<Uuid, StoreError> {
             let mut pushed = self.pushed.lock().unwrap();
             if pushed.len() >= *self.capacity.lock().unwrap() {
@@ -728,6 +835,7 @@ mod tests {
             );
             let source = Arc::new(FakeExtractor {
                 source: Mutex::new(Source::Entries(Vec::new())),
+                last_options: Mutex::new(None),
             });
             let queue = Arc::new(FakeQueue {
                 pushed: Mutex::new(Vec::new()),
@@ -743,6 +851,7 @@ mod tests {
                 ExtractCtx::new(tools.clone(), tools),
                 FeedSettings {
                     tick: Duration::from_secs(1),
+                    sub_interval: Duration::from_secs(3600),
                     max_fail_count,
                     push_limit,
                     poll_concurrency: 2,
@@ -899,5 +1008,63 @@ mod tests {
         assert!(!h.state().await.enabled);
         assert_eq!(h.notices().len(), 1);
         assert!(h.notices()[0].contains("已自动停用"));
+    }
+
+    #[tokio::test]
+    async fn full_queue_does_not_mark_overflow_seen_when_enqueue_fails() {
+        let h = Harness::new(2, 8).await;
+        h.set_source(Source::Entries(vec![1]));
+        h.tick().await;
+
+        h.set_source(Source::Entries(vec![5, 4, 3, 2, 1]));
+        *h.queue.capacity.lock().unwrap() = 0;
+        h.tick().await;
+        assert!(h.pushed().is_empty());
+        assert!(!h.store.is_seen(h.sub, "2").await.unwrap());
+        assert!(!h.store.is_seen(h.sub, "3").await.unwrap());
+        assert!(!h.store.is_seen(h.sub, "4").await.unwrap());
+        assert!(!h.store.is_seen(h.sub, "5").await.unwrap());
+
+        *h.queue.capacity.lock().unwrap() = usize::MAX;
+        h.tick().await;
+        assert_eq!(h.pushed(), ["4", "5"]);
+        assert!(h.store.is_seen(h.sub, "2").await.unwrap());
+        assert!(h.store.is_seen(h.sub, "3").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn group_subscription_uses_chat_options_only_and_ignores_creator_personal_options() {
+        let h = Harness::new(10, 8).await;
+        let mut user_opts = OptionValues::new();
+        user_opts.insert("sp", OptionValue::Flag(true));
+        h.store
+            .set_platform(Scope::User, USER, "fake", &user_opts)
+            .await
+            .unwrap();
+
+        let mut chat_opts = OptionValues::new();
+        chat_opts.insert("sp", OptionValue::Flag(false));
+        h.store
+            .set_platform(Scope::Chat, CHAT, "fake", &chat_opts)
+            .await
+            .unwrap();
+
+        h.set_source(Source::Entries(vec![1]));
+        h.tick().await;
+        let seen_opts = h.source.last_options.lock().unwrap().clone().unwrap();
+        assert_eq!(seen_opts.get("sp"), Some(&OptionValue::Flag(false)));
+    }
+
+    #[tokio::test]
+    async fn configured_sub_interval_overrides_stored_row_interval() {
+        let mut h = Harness::new(10, 8).await;
+        h.scheduler.settings.sub_interval = Duration::from_secs(45);
+        h.scheduler.settings.tick = Duration::from_secs(30);
+        h.set_source(Source::Entries(vec![1]));
+        let before = OffsetDateTime::now_utc();
+        h.tick().await;
+        let due = h.state().await.next_due_at;
+        assert!(due >= before + TimeDuration::seconds(44));
+        assert!(due <= before + TimeDuration::seconds(60));
     }
 }
