@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "anyhow",
  "config",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-bilibili"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "feedbot-core",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-bot"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-core"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-extractors"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "feedbot-bilibili",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-feed"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "feedbot-core",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-media"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-netease"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "feedbot-core",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-pixiv"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "feedbot-core",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-rss"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "feedbot-core",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-site-common"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-store"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "chacha20poly1305",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-x"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "feedbot-core",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "feedbot-youtube"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "async-trait",
  "feedbot-core",

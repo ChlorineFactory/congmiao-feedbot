@@ -1,6 +1,6 @@
 services:
   feedbot:
-    image: "${FEEDBOT_IMAGE:-ghcr.io/chlorinefactory/congmiao-feedbot:v2.3.0}"
+    image: "${FEEDBOT_IMAGE:-ghcr.io/chlorinefactory/congmiao-feedbot:v2.3.1}"
     restart: unless-stopped
     env_file: .env
     environment:
