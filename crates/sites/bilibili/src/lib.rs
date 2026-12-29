@@ -18,14 +18,19 @@ mod wbi;
 use auth::{BilibiliAuth, cookie_from_req};
 pub use cdn::BilibiliCdn;
 use feed::parse_space;
-use links::{expand_if_short, is_bilibili_host, is_short_bili_host, parse_target, rewrite};
+use links::{
+    expand_if_short, is_bilibili_host, is_short_bili_host, parse_target, parse_video_page, rewrite,
+};
 
 use async_trait::async_trait;
 use feedbot_core::auth::AuthProvider;
 use feedbot_core::extract::{
-    ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, FeedEntry, HttpClient,
+    ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, FeedEntry, FeedPage, HttpClient,
 };
-use feedbot_core::options::{OptionDef, OptionDefault, OptionKind, OptionSpec};
+use feedbot_core::options::{
+    OPT_AUDIO, OPT_DOCUMENT, OPT_SILENT, OPT_SPOILER, OptionDef, OptionDefault, OptionKind,
+    OptionSpec,
+};
 use feedbot_core::{Present, SiteMeta};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,12 +51,32 @@ const SPEC: OptionSpec = OptionSpec {
             desc: "视频最高高度",
         },
         OptionDef {
-            name: "sp",
-            aliases: &["spoiler"],
+            name: "p",
+            aliases: &["pages"],
+            kind: OptionKind::IntRange { min: 1, max: 999 },
+            default: None,
+            affects_output: true,
+            desc: "视频分 P 或多图动态/专栏页码区间，例如 +p:2、+p:1-3（视频单次最多 10 P）",
+        },
+        OPT_AUDIO,
+        OPT_DOCUMENT,
+        OPT_SPOILER,
+        OPT_SILENT,
+        OptionDef {
+            name: "live",
+            aliases: &[],
             kind: OptionKind::Flag,
             default: None,
             affects_output: false,
-            desc: "Telegram 遮罩。默认关，+sp 打开，-sp 关闭",
+            desc: "空间动态订阅是否包含开播提醒。默认开，-live 屏蔽",
+        },
+        OptionDef {
+            name: "fw",
+            aliases: &["forward"],
+            kind: OptionKind::Flag,
+            default: None,
+            affects_output: false,
+            desc: "空间动态订阅是否包含转发动态。默认开，-fw 屏蔽",
         },
     ],
 };
@@ -168,14 +193,23 @@ impl Extractor for BilibiliExtractor {
         feed::canonical_space_url(url)
     }
 
+    async fn feed_page(
+        &self,
+        ctx: &ExtractCtx,
+        req: &ExtractRequest,
+    ) -> Result<FeedPage, ExtractError> {
+        let source = parse_space(&req.url).ok_or(ExtractError::Unsupported)?;
+        let cookie = cookie_from_req(req);
+        self.space_feed_page(ctx, &source, cookie.as_deref(), &req.options)
+            .await
+    }
+
     async fn feed(
         &self,
         ctx: &ExtractCtx,
         req: &ExtractRequest,
     ) -> Result<Vec<FeedEntry>, ExtractError> {
-        let source = parse_space(&req.url).ok_or(ExtractError::Unsupported)?;
-        let cookie = cookie_from_req(req);
-        self.space_feed(ctx, &source, cookie.as_deref()).await
+        Ok(self.feed_page(ctx, req).await?.entries)
     }
 
     async fn extract(
@@ -185,6 +219,7 @@ impl Extractor for BilibiliExtractor {
     ) -> Result<Extracted, ExtractError> {
         let url = expand_if_short(ctx, &req.url).await?;
         let target = parse_target(&url).ok_or(ExtractError::Unsupported)?;
+        let url_page = parse_video_page(&url);
         let cookie = cookie_from_req(req);
         match target {
             BilibiliTarget::Live(room) => self.extract_live(ctx, &room, cookie.as_deref()).await,
@@ -193,10 +228,20 @@ impl Extractor for BilibiliExtractor {
                     .await
             }
             BilibiliTarget::Audio(id) => self.extract_audio(ctx, &id, cookie.as_deref()).await,
-            BilibiliTarget::Article(id) => self.extract_article(ctx, &id, cookie.as_deref()).await,
-            BilibiliTarget::Video(id) => {
-                self.extract_video(ctx, Some(&id), None, cookie.as_deref(), &req.options)
+            BilibiliTarget::Article(id) => {
+                self.extract_article(ctx, &id, cookie.as_deref(), &req.options)
                     .await
+            }
+            BilibiliTarget::Video(id) => {
+                self.extract_video(
+                    ctx,
+                    Some(&id),
+                    None,
+                    url_page,
+                    cookie.as_deref(),
+                    &req.options,
+                )
+                .await
             }
             BilibiliTarget::Bangumi(id) => {
                 self.extract_bangumi(ctx, &id, cookie.as_deref(), &req.options)

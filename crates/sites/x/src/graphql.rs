@@ -115,6 +115,29 @@ pub(super) fn tweet_from_graphql(json: &Value) -> Result<Tweet, ExtractError> {
         .pointer("/data/tweetResult/result")
         .and_then(unwrap_visibility)
         .ok_or_else(|| ExtractError::Failed("推文不存在或已删除".into()))?;
+    let quoted = result
+        .pointer("/quoted_status_result/result")
+        .and_then(unwrap_visibility);
+    let quoted_id = quoted
+        .and_then(|q| {
+            json_str(q, "/rest_id").or_else(|| json_str(q.get("legacy").unwrap_or(q), "/id_str"))
+        })
+        .or_else(|| {
+            json_str(
+                result.get("legacy").unwrap_or(result),
+                "/quoted_status_id_str",
+            )
+        });
+    let outer = tweet_node_from_graphql(result, quoted_id)?;
+    if let Some(q_node) = quoted
+        && let Ok(q_tweet) = tweet_node_from_graphql(q_node, None)
+    {
+        return Ok(super::merge_quoted_tweet(outer, q_tweet));
+    }
+    Ok(outer)
+}
+
+fn tweet_node_from_graphql(result: &Value, quoted_id: Option<&str>) -> Result<Tweet, ExtractError> {
     let typename = result
         .get("__typename")
         .and_then(Value::as_str)
@@ -146,12 +169,50 @@ pub(super) fn tweet_from_graphql(json: &Value) -> Result<Tweet, ExtractError> {
         .cloned()
         .unwrap_or(Value::Array(Vec::new()));
     let details: Vec<MediaDetail> = serde_json::from_value(media_src).unwrap_or_default();
+
+    let mut url_pairs = Vec::new();
+    let mut strip_urls = Vec::new();
+    for urls_val in [
+        result.pointer("/note_tweet/note_tweet_results/result/entity_set/urls"),
+        legacy.pointer("/entities/urls"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(arr) = urls_val.as_array() {
+            for entry in arr {
+                let short = json_str(entry, "/url").unwrap_or("");
+                let expanded = json_str(entry, "/expanded_url").unwrap_or("");
+                if super::is_quoted_status_url(expanded, quoted_id) {
+                    if !short.is_empty() {
+                        strip_urls.push(short.to_string());
+                    }
+                    if !expanded.is_empty() {
+                        strip_urls.push(expanded.to_string());
+                    }
+                } else if !short.is_empty() && !expanded.is_empty() {
+                    url_pairs.push((short.to_string(), expanded.to_string()));
+                }
+            }
+        }
+    }
+    for media_val in [extended_media, entity_media].into_iter().flatten() {
+        if let Some(arr) = media_val.as_array() {
+            for entry in arr {
+                if let Some(u) = json_str(entry, "/url").filter(|s| !s.is_empty()) {
+                    strip_urls.push(u.to_string());
+                }
+            }
+        }
+    }
+    let raw_text = json_str(result, "/note_tweet/note_tweet_results/result/text")
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| json_str(legacy, "/full_text"))
+        .or_else(|| json_str(legacy, "/text"));
+    let text = raw_text.map(|raw| super::clean_tweet_text(raw, &url_pairs, &strip_urls));
+
     Ok(Tweet {
-        text: json_str(result, "/note_tweet/note_tweet_results/result/text")
-            .filter(|text| !text.trim().is_empty())
-            .or_else(|| json_str(legacy, "/full_text"))
-            .or_else(|| json_str(legacy, "/text"))
-            .map(str::to_string),
+        text,
         name: user_legacy
             .and_then(|u| u.get("name"))
             .or_else(|| user_core.and_then(|u| u.get("name")))

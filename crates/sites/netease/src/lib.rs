@@ -7,9 +7,11 @@ use feedbot_core::auth::{
 };
 use feedbot_core::extract::{
     Engagement, ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, FeedEntry,
-    HttpClient, HttpMethod, HttpRequest, HttpResponse, MediaItem, MediaKind, MediaSource,
+    FeedPage, HttpClient, HttpMethod, HttpRequest, HttpResponse, MediaItem, MediaKind, MediaSource,
 };
-use feedbot_core::options::{OptionDef, OptionDefault, OptionKind, OptionSpec, OptionValue};
+use feedbot_core::options::{
+    OPT_SILENT, OPT_SPOILER, OptionDef, OptionDefault, OptionKind, OptionSpec, OptionValue,
+};
 use feedbot_core::{Present, SiteMeta};
 use feedbot_site_common::render_qr_png;
 use http::HeaderMap;
@@ -43,14 +45,8 @@ const SPEC: OptionSpec = OptionSpec {
             affects_output: true,
             desc: "MV 清晰度",
         },
-        OptionDef {
-            name: "sp",
-            aliases: &["spoiler"],
-            kind: OptionKind::Flag,
-            default: None,
-            affects_output: false,
-            desc: "Telegram 遮罩。默认关，+sp 打开，-sp 关闭",
-        },
+        OPT_SPOILER,
+        OPT_SILENT,
     ],
 };
 
@@ -167,26 +163,31 @@ impl Extractor for NeteaseExtractor {
             .flatten()
     }
 
-    async fn feed(
+    async fn feed_page(
         &self,
         ctx: &ExtractCtx,
         req: &ExtractRequest,
-    ) -> Result<Vec<FeedEntry>, ExtractError> {
+    ) -> Result<FeedPage, ExtractError> {
         let cookie = cookie_from_req(req);
-        let (path, ids_ptr, fallback_ptr, id) = match parse_kind_and_id(&req.url) {
+        let (path, name_ptr, ids_ptr, fallback_ptr, id) = match parse_kind_and_id(&req.url) {
             Some((NeteaseKind::Playlist, id)) => (
                 "/playlist/detail",
+                "/playlist/name",
                 "/playlist/trackIds",
                 "/playlist/tracks",
                 id,
             ),
-            Some((NeteaseKind::Album, id)) => ("/album", "/songs", "/songs", id),
+            Some((NeteaseKind::Album, id)) => ("/album", "/album/name", "/songs", "/songs", id),
             _ => return Err(ExtractError::Unsupported),
         };
         let root = self
             .sidecar_get(ctx, path, &[("id", &id)], cookie.as_deref())
             .await?;
         require_login(&root, &Value::Null)?;
+        let title = json_str(&root, name_ptr)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let list = root
             .pointer(ids_ptr)
             .and_then(Value::as_array)
@@ -203,7 +204,7 @@ impl Extractor for NeteaseExtractor {
                     .cmp(&json_u64(a, "/at").unwrap_or(0))
             });
         }
-        sorted
+        let entries = sorted
             .into_iter()
             .filter_map(|track| json_u64(track, "/id"))
             .take(FEED_LIMIT)
@@ -213,7 +214,16 @@ impl Extractor for NeteaseExtractor {
                     url: parse_url(&format!("https://music.163.com/#/song?id={song}"))?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, ExtractError>>()?;
+        Ok(FeedPage { title, entries })
+    }
+
+    async fn feed(
+        &self,
+        ctx: &ExtractCtx,
+        req: &ExtractRequest,
+    ) -> Result<Vec<FeedEntry>, ExtractError> {
+        Ok(self.feed_page(ctx, req).await?.entries)
     }
 
     async fn extract(
@@ -1271,6 +1281,7 @@ mod tests {
             let http = Arc::new(FakeHttp::new().json(
                 &route("/playlist/detail"),
                 json!({ "code": 200, "playlist": {
+                    "name": "我的红心歌单",
                     "trackIds": [
                         { "id": 10, "at": 100 },
                         { "id": 30, "at": 300 },
@@ -1285,8 +1296,9 @@ mod tests {
                 OptionValues::new(),
                 None,
             );
-            let entries = ext.feed(&http.ctx(), &req).await.unwrap();
-            let got: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+            let page = ext.feed_page(&http.ctx(), &req).await.unwrap();
+            assert_eq!(page.title.as_deref(), Some("我的红心歌单"));
+            let got: Vec<&str> = page.entries.iter().map(|e| e.key.as_str()).collect();
             assert_eq!(got, ["30", "20", "10"]);
         }
 

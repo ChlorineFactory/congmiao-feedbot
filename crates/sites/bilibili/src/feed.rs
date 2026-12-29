@@ -2,9 +2,10 @@
 //! dynamic, `/{mid}/video` for uploads only.
 
 use super::BilibiliExtractor;
-use super::dynamic::{live_room_url_from_major, video_url_from_major};
+use super::dynamic::{author_name, live_room_url_from_major, video_url_from_major};
 use super::links::is_bilibili_host;
-use feedbot_core::extract::{ExtractCtx, ExtractError, FeedEntry};
+use feedbot_core::extract::{ExtractCtx, ExtractError, FeedEntry, FeedPage};
+use feedbot_core::options::{OptionValue, OptionValues};
 use serde_json::Value;
 use url::Url;
 
@@ -14,6 +15,7 @@ const SPACE_FEATURES: &str = "itemOpusStyle";
 const TYPE_VIDEO: &str = "DYNAMIC_TYPE_AV";
 const TYPE_UGC_SEASON: &str = "DYNAMIC_TYPE_UGC_SEASON";
 const TYPE_LIVE_RCMD: &str = "DYNAMIC_TYPE_LIVE_RCMD";
+const TYPE_FORWARD: &str = "DYNAMIC_TYPE_FORWARD";
 /// Deleted or invisible dynamics.
 const TYPE_NONE: &str = "DYNAMIC_TYPE_NONE";
 
@@ -65,12 +67,13 @@ pub(super) fn canonical_space_url(url: &Url) -> Option<Url> {
 }
 
 impl BilibiliExtractor {
-    pub(super) async fn space_feed(
+    pub(super) async fn space_feed_page(
         &self,
         ctx: &ExtractCtx,
         source: &SpaceSource,
         cookie: Option<&str>,
-    ) -> Result<Vec<FeedEntry>, ExtractError> {
+        options: &OptionValues,
+    ) -> Result<FeedPage, ExtractError> {
         let root = self
             .wbi_json(
                 ctx,
@@ -83,21 +86,55 @@ impl BilibiliExtractor {
                 cookie,
             )
             .await?;
-        space_entries(&root, source.videos_only)
+        space_page_with_options(&root, source, options)
     }
 }
 
 /// Feed entries from the first page of a space feed, newest first. Video
 /// dynamics point at the video so they get the video layout; others at the
 /// dynamic itself. The key is always the dynamic id.
+#[cfg(test)]
 pub(super) fn space_entries(
     root: &Value,
     videos_only: bool,
 ) -> Result<Vec<FeedEntry>, ExtractError> {
+    let source = SpaceSource {
+        mid: String::new(),
+        videos_only,
+    };
+    Ok(space_page_with_options(root, &source, &OptionValues::new())?.entries)
+}
+
+pub(super) fn space_page_with_options(
+    root: &Value,
+    source: &SpaceSource,
+    options: &OptionValues,
+) -> Result<FeedPage, ExtractError> {
     let items = root
         .pointer("/data/items")
         .and_then(Value::as_array)
         .ok_or_else(|| ExtractError::Failed("Bilibili 未返回动态列表".into()))?;
+    let skip_live = options.get("live") == Some(&OptionValue::Flag(false));
+    let skip_forward = options.get("fw") == Some(&OptionValue::Flag(false));
+    let uploader = items
+        .iter()
+        .find(|item| {
+            !source.mid.is_empty()
+                && json_u64(item, "/modules/module_author/mid")
+                    .is_some_and(|mid| mid.to_string() == source.mid)
+        })
+        .or_else(|| items.first())
+        .map(author_name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let title = uploader.map(|name| {
+        if source.videos_only {
+            format!("{name}（投稿）")
+        } else {
+            name
+        }
+    });
+
     let mut dated: Vec<(u64, FeedEntry)> = Vec::new();
     for item in items {
         let Some(id) = json_str(item, "/id_str").filter(|s| is_digits(s)) else {
@@ -107,13 +144,21 @@ pub(super) fn space_entries(
         if kind == TYPE_NONE {
             continue;
         }
+        if skip_live && kind == TYPE_LIVE_RCMD {
+            continue;
+        }
+        let is_forward =
+            kind == TYPE_FORWARD || item.get("orig").is_some_and(|orig| !orig.is_null());
+        if skip_forward && is_forward {
+            continue;
+        }
         let major = item
             .pointer("/modules/module_dynamic/major")
             .unwrap_or(&Value::Null);
         let video_link = matches!(kind, TYPE_VIDEO | TYPE_UGC_SEASON)
             .then(|| video_url_from_major(major))
             .flatten();
-        let link = if videos_only {
+        let link = if source.videos_only {
             let Some(v) = video_link else {
                 continue;
             };
@@ -140,7 +185,10 @@ pub(super) fn space_entries(
         ));
     }
     dated.sort_by_key(|(published, _)| std::cmp::Reverse(*published));
-    Ok(dated.into_iter().map(|(_, e)| e).collect())
+    Ok(FeedPage {
+        title,
+        entries: dated.into_iter().map(|(_, e)| e).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -327,5 +375,72 @@ mod tests {
             videos[0].url.as_str(),
             "https://www.bilibili.com/video/BV1xx411c7mD"
         );
+    }
+
+    #[test]
+    fn space_page_extracts_uploader_title_and_applies_live_and_forward_filters() {
+        let live_content = json!({
+            "live_play_info": { "room_id": 4242, "title": "开播" }
+        })
+        .to_string();
+        let root = json!({
+            "code": 0,
+            "data": {
+                "items": [
+                    {
+                        "id_str": "300",
+                        "type": "DYNAMIC_TYPE_LIVE_RCMD",
+                        "modules": {
+                            "module_author": { "mid": 2, "name": "测试UP主", "pub_ts": 3000 },
+                            "module_dynamic": {
+                                "major": { "live_rcmd": { "content": live_content } }
+                            }
+                        }
+                    },
+                    {
+                        "id_str": "200",
+                        "type": "DYNAMIC_TYPE_FORWARD",
+                        "modules": { "module_author": { "mid": 2, "name": "测试UP主", "pub_ts": 2000 } },
+                        "orig": { "id_str": "199" }
+                    },
+                    {
+                        "id_str": "100",
+                        "type": "DYNAMIC_TYPE_AV",
+                        "modules": {
+                            "module_author": { "mid": 2, "name": "测试UP主", "pub_ts": 1000 },
+                            "module_dynamic": {
+                                "major": { "archive": { "bvid": "BV1xx411c7mD" } }
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+        let mut opts = OptionValues::new();
+        opts.insert("live", OptionValue::Flag(false));
+        opts.insert("fw", OptionValue::Flag(false));
+        let page = space_page_with_options(
+            &root,
+            &SpaceSource {
+                mid: "2".into(),
+                videos_only: false,
+            },
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(page.title.as_deref(), Some("测试UP主"));
+        let keys: Vec<&str> = page.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["100"]);
+
+        let videos_page = space_page_with_options(
+            &root,
+            &SpaceSource {
+                mid: "2".into(),
+                videos_only: true,
+            },
+            &OptionValues::new(),
+        )
+        .unwrap();
+        assert_eq!(videos_page.title.as_deref(), Some("测试UP主（投稿）"));
     }
 }

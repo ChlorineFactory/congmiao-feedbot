@@ -6,10 +6,13 @@ use feedbot_core::auth::{
     Credential, CredentialStatus,
 };
 use feedbot_core::extract::{
-    ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, FeedEntry, HttpClient,
-    HttpRequest, MediaItem, MediaKind, MediaSource, UgoiraFrame,
+    ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, FeedEntry, FeedPage,
+    HttpClient, HttpRequest, MediaItem, MediaKind, MediaSource, UgoiraFrame,
 };
-use feedbot_core::options::{OptionDef, OptionDefault, OptionKind, OptionSpec, OptionValue};
+use feedbot_core::options::{
+    OPT_DOCUMENT, OPT_SILENT, OPT_SPOILER, OptionDef, OptionDefault, OptionKind, OptionSpec,
+    OptionValue,
+};
 use feedbot_core::{Present, SiteMeta};
 use http::header::{COOKIE, REFERER, USER_AGENT};
 use http::{HeaderMap, HeaderValue};
@@ -48,13 +51,24 @@ const SPEC: OptionSpec = OptionSpec {
             affects_output: true,
             desc: "页码或区间，例如 +p:3、+p:1-5（仅 illust/manga）",
         },
+        OPT_DOCUMENT,
+        OPT_SPOILER,
+        OPT_SILENT,
         OptionDef {
-            name: "sp",
-            aliases: &["spoiler"],
+            name: "ai",
+            aliases: &[],
             kind: OptionKind::Flag,
             default: None,
             affects_output: false,
-            desc: "遮罩 R18 默认开，全年龄用 +sp 打开，-sp 关闭",
+            desc: "是否允许 AI 生成作品。默认允许，-ai 自动跳过",
+        },
+        OptionDef {
+            name: "r18",
+            aliases: &["nsfw"],
+            kind: OptionKind::Flag,
+            default: None,
+            affects_output: false,
+            desc: "是否允许 R-18 / R-18G 作品。默认允许，-r18 自动跳过",
         },
     ],
 };
@@ -112,6 +126,28 @@ impl Extractor for PixivExtractor {
         Url::parse(&format!("https://pixiv.net/users/{id}")).ok()
     }
 
+    async fn feed_page(
+        &self,
+        ctx: &ExtractCtx,
+        req: &ExtractRequest,
+    ) -> Result<FeedPage, ExtractError> {
+        let user = parse_user_id(&req.url).ok_or(ExtractError::Unsupported)?;
+        let entries = self.feed(ctx, req).await?;
+        let cookie = cookie_from_req(req);
+        let title = if let Ok(headers) = pixiv_headers(cookie.as_deref())
+            && let Ok(url) = ajax_url(&format!("user/{user}?full=0"))
+            && let Ok(summary) = ajax_body::<UserSummary>(ctx, url, headers, cookie.is_some()).await
+        {
+            summary
+                .name
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+        } else {
+            None
+        };
+        Ok(FeedPage { title, entries })
+    }
+
     async fn feed(
         &self,
         ctx: &ExtractCtx,
@@ -157,6 +193,12 @@ impl Extractor for PixivExtractor {
 
         let detail_url = ajax_url(&format!("illust/{id}"))?;
         let body: IllustBody = ajax_body(ctx, detail_url, api_headers.clone(), has_cred).await?;
+        if req.options.get("r18") == Some(&OptionValue::Flag(false)) && body.nsfw() {
+            return Err(ExtractError::Filtered("R-18 作品".into()));
+        }
+        if req.options.get("ai") == Some(&OptionValue::Flag(false)) && body.ai() {
+            return Err(ExtractError::Filtered("AI 作品".into()));
+        }
 
         let title = body
             .illust_title
@@ -556,6 +598,12 @@ struct ProfileAll {
     illusts: HashMap<String, serde_json::Value>,
     #[serde(default, deserialize_with = "id_map")]
     manga: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserSummary {
+    #[serde(default)]
+    name: Option<String>,
 }
 
 fn id_map<'de, D>(d: D) -> Result<HashMap<String, serde_json::Value>, D::Error>
@@ -1103,6 +1151,60 @@ mod tests {
             let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
             assert_eq!(keys, ["12", "8", "5"]);
             assert_eq!(entries[0].url.as_str(), "https://www.pixiv.net/artworks/12");
+
+            let http_with_user = Arc::new(
+                FakeHttp::new()
+                    .json(
+                        "www.pixiv.net/ajax/user/9/profile/all",
+                        ok(json!({ "illusts": { "12": null }, "manga": {} })),
+                    )
+                    .json("www.pixiv.net/ajax/user/9", ok(json!({ "name": "画师A" }))),
+            );
+            let page = PixivExtractor::new(http_with_user.clone())
+                .feed_page(&http_with_user.ctx(), &req)
+                .await
+                .unwrap();
+            assert_eq!(page.title.as_deref(), Some("画师A"));
+            assert_eq!(page.entries.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn minus_ai_and_minus_r18_return_filtered_error() {
+            let http = Arc::new(FakeHttp::new().json(
+                DETAIL,
+                ok(json!({
+                    "illustTitle": "AI R18",
+                    "xRestrict": 1,
+                    "aiType": 2,
+                    "pageCount": 1,
+                    "urls": page(0)["urls"]
+                })),
+            ));
+            let ext = PixivExtractor::new(http.clone());
+
+            let no_ai = request(
+                "pixiv",
+                "https://www.pixiv.net/artworks/7",
+                options(&ext, &["-ai"]),
+                Some("abc"),
+            );
+            let err = ext.extract(&http.ctx(), &no_ai).await.unwrap_err();
+            assert!(
+                matches!(&err, ExtractError::Filtered(m) if m.contains("AI")),
+                "{err:?}"
+            );
+
+            let no_r18 = request(
+                "pixiv",
+                "https://www.pixiv.net/artworks/7",
+                options(&ext, &["-r18"]),
+                Some("abc"),
+            );
+            let err = ext.extract(&http.ctx(), &no_r18).await.unwrap_err();
+            assert!(
+                matches!(&err, ExtractError::Filtered(m) if m.contains("R-18")),
+                "{err:?}"
+            );
         }
 
         #[tokio::test]

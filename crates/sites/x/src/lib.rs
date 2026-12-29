@@ -21,9 +21,12 @@ use async_trait::async_trait;
 use feedbot_core::auth::AuthProvider;
 use feedbot_core::extract::{
     Engagement, ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, FeedEntry,
-    HttpClient, MediaKind,
+    FeedPage, HttpClient, MediaKind,
 };
-use feedbot_core::options::{OptionDef, OptionDefault, OptionKind, OptionSpec, OptionValue};
+use feedbot_core::options::{
+    OPT_DOCUMENT, OPT_SILENT, OPT_SPOILER, OptionDef, OptionDefault, OptionKind, OptionSpec,
+    OptionValue,
+};
 use feedbot_core::{Present, SiteMeta};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -39,6 +42,14 @@ const X_REWRITE_HOSTS: &[&str] = &[
     "mobile.twitter.com",
     "m.twitter.com",
     "www.twitter.com",
+    "fxtwitter.com",
+    "www.fxtwitter.com",
+    "vxtwitter.com",
+    "www.vxtwitter.com",
+    "fixupx.com",
+    "www.fixupx.com",
+    "fixvx.com",
+    "www.fixvx.com",
 ];
 
 const SPEC: OptionSpec = OptionSpec {
@@ -61,14 +72,9 @@ const SPEC: OptionSpec = OptionSpec {
             affects_output: true,
             desc: "多图页码或区间，例如 +p:2、+p:1-3",
         },
-        OptionDef {
-            name: "sp",
-            aliases: &["spoiler"],
-            kind: OptionKind::Flag,
-            default: None,
-            affects_output: false,
-            desc: "Telegram 遮罩。敏感内容默认开，全年龄用 +sp 打开，-sp 关闭",
-        },
+        OPT_DOCUMENT,
+        OPT_SPOILER,
+        OPT_SILENT,
     ],
 };
 
@@ -151,14 +157,22 @@ impl Extractor for XExtractor {
         true
     }
 
+    async fn feed_page(
+        &self,
+        ctx: &ExtractCtx,
+        req: &ExtractRequest,
+    ) -> Result<FeedPage, ExtractError> {
+        let screen_name = parse_profile(&req.url).ok_or(ExtractError::Unsupported)?;
+        let cookie = cookie_from_req(req).ok_or_else(|| ExtractError::AuthRequired("x".into()))?;
+        self.profile_feed_page(ctx, &screen_name, &cookie).await
+    }
+
     async fn feed(
         &self,
         ctx: &ExtractCtx,
         req: &ExtractRequest,
     ) -> Result<Vec<FeedEntry>, ExtractError> {
-        let screen_name = parse_profile(&req.url).ok_or(ExtractError::Unsupported)?;
-        let cookie = cookie_from_req(req).ok_or_else(|| ExtractError::AuthRequired("x".into()))?;
-        self.profile_feed(ctx, &screen_name, &cookie).await
+        Ok(self.feed_page(ctx, req).await?.entries)
     }
 
     async fn extract(
@@ -270,6 +284,75 @@ fn title_from_text(text: &str) -> Option<String> {
     } else {
         Some(line.chars().take(MAX).collect())
     }
+}
+
+/// Expand `t.co` URL entities to their target `expanded_url` and remove
+/// self-referential media or quoted-status `t.co` links.
+pub(crate) fn clean_tweet_text(
+    raw: &str,
+    url_pairs: &[(String, String)],
+    strip_urls: &[String],
+) -> String {
+    let mut out = raw.to_string();
+    for s in strip_urls {
+        if !s.is_empty() {
+            out = out.replace(s, "");
+        }
+    }
+    for (short, expanded) in url_pairs {
+        if !short.is_empty() && !expanded.is_empty() {
+            out = out.replace(short, expanded);
+        }
+    }
+    out.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn is_quoted_status_url(expanded_url: &str, quoted_id: Option<&str>) -> bool {
+    let Some(qid) = quoted_id.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let clean = expanded_url.split('?').next().unwrap_or(expanded_url);
+    clean
+        .trim_end_matches('/')
+        .ends_with(&format!("/status/{qid}"))
+}
+
+pub(crate) fn merge_quoted_tweet(mut outer: Tweet, quoted: Tweet) -> Tweet {
+    let q_text = quoted.text.as_deref().map(str::trim).unwrap_or("");
+    let q_author = quoted
+        .screen_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("@{s}"))
+        .or_else(|| quoted.name.clone().filter(|s| !s.is_empty()));
+    let quote_block = match (
+        q_author.as_deref(),
+        !q_text.is_empty(),
+        !quoted.media.is_empty(),
+    ) {
+        (Some(who), true, _) => Some(format!("引用 {who}：\n{q_text}")),
+        (None, true, _) => Some(format!("引用：\n{q_text}")),
+        (Some(who), false, true) => Some(format!("引用 {who}")),
+        _ => None,
+    };
+    if let Some(block) = quote_block {
+        let base = outer.text.as_deref().map(str::trim).unwrap_or("");
+        outer.text = Some(if base.is_empty() {
+            block
+        } else {
+            format!("{base}\n\n{block}")
+        });
+    }
+    if outer.media.is_empty() && !outer.has_attachments && !quoted.media.is_empty() {
+        outer.media = quoted.media;
+        outer.has_attachments = true;
+    }
+    outer
 }
 
 #[cfg(test)]
@@ -677,7 +760,7 @@ mod tests {
                 "text": text,
                 "user": { "name": "A", "screen_name": "a" },
                 "favorite_count": 3,
-                "quoted_tweet": syndication(),
+                "quoted_tweet": { "__typename": "Tombstone" },
             });
             let mut authenticated = graphql();
             let result = authenticated
@@ -824,12 +907,118 @@ mod tests {
                 "https://www.x.com/foo/status/123",
                 "https://m.twitter.com/foo/status/123",
                 "https://mobile.x.com/foo/status/123",
+                "https://fxtwitter.com/foo/status/123",
+                "https://www.fxtwitter.com/foo/status/123",
+                "https://vxtwitter.com/foo/status/123",
+                "https://fixupx.com/foo/status/123",
+                "https://fixvx.com/foo/status/123",
             ] {
                 let u = url(raw);
                 assert!(ext.matches(&u), "should match {raw}");
                 let rewritten = ext.rewrite_url(&u).unwrap();
                 assert_eq!(rewritten.host_str(), Some("twitter.com"));
             }
+        }
+
+        #[tokio::test]
+        async fn tco_expansion_media_strip_and_quote_tweet_inheritance() {
+            let syn_body = json!({
+                "text": "看看这个 https://t.co/doc1 https://t.co/qt99",
+                "user": { "name": "Alice", "screen_name": "alice" },
+                "entities": {
+                    "urls": [
+                        { "url": "https://t.co/doc1", "expanded_url": "https://rust-lang.org" },
+                        { "url": "https://t.co/qt99", "expanded_url": "https://x.com/bob/status/99" }
+                    ]
+                },
+                "quoted_tweet": {
+                    "id_str": "99",
+                    "text": "原推照片 https://t.co/pic1",
+                    "user": { "name": "Bob", "screen_name": "bob" },
+                    "mediaDetails": [{
+                        "type": "photo",
+                        "url": "https://t.co/pic1",
+                        "media_url_https": "https://pbs.twimg.com/media/quoted.jpg"
+                    }]
+                }
+            });
+            let http = Arc::new(FakeHttp::new().json(SYNDICATION, syn_body));
+            let ext = XExtractor::new(http.clone(), Default::default());
+            let extracted = ext
+                .extract(
+                    &http.ctx(),
+                    &request(
+                        "x",
+                        "https://fxtwitter.com/alice/status/20",
+                        options(&ext, &[]),
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                extracted.description.as_deref(),
+                Some("看看这个 https://rust-lang.org\n\n引用 @bob：\n原推照片")
+            );
+            assert_eq!(extracted.items.len(), 1);
+            assert!(photo_url(&extracted, 0).contains("quoted.jpg"));
+
+            // GraphQL path: outer tweet has its own media + quotes another tweet.
+            let gql_body = json!({
+                "data": {
+                    "tweetResult": {
+                        "result": {
+                            "__typename": "Tweet",
+                            "core": { "user_results": { "result": { "legacy": { "name": "A", "screen_name": "a" } } } },
+                            "legacy": {
+                                "full_text": "外层带图 https://t.co/ext1 https://t.co/m_own",
+                                "quoted_status_id_str": "88",
+                                "entities": {
+                                    "urls": [{ "url": "https://t.co/ext1", "expanded_url": "https://example.org" }]
+                                },
+                                "extended_entities": {
+                                    "media": [{
+                                        "type": "photo",
+                                        "url": "https://t.co/m_own",
+                                        "media_url_https": "https://pbs.twimg.com/media/own.jpg"
+                                    }]
+                                }
+                            },
+                            "quoted_status_result": {
+                                "result": {
+                                    "__typename": "Tweet",
+                                    "rest_id": "88",
+                                    "core": { "user_results": { "result": { "legacy": { "name": "B", "screen_name": "b" } } } },
+                                    "legacy": {
+                                        "full_text": "被引用文字",
+                                        "extended_entities": {
+                                            "media": [{
+                                                "type": "photo",
+                                                "media_url_https": "https://pbs.twimg.com/media/other.jpg"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let http_gql = Arc::new(FakeHttp::new().json(&graphql_route(), gql_body));
+            let ext_gql = XExtractor::new(http_gql.clone(), Default::default());
+            let extracted_gql = ext_gql
+                .extract(
+                    &http_gql.ctx(),
+                    &request("x", URL, options(&ext_gql, &[]), Some(COOKIE)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                extracted_gql.description.as_deref(),
+                Some("外层带图 https://example.org\n\n引用 @b：\n被引用文字")
+            );
+            assert_eq!(extracted_gql.items.len(), 1);
+            assert!(photo_url(&extracted_gql, 0).contains("own.jpg"));
         }
 
         #[test]

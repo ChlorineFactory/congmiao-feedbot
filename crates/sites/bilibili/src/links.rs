@@ -153,6 +153,14 @@ pub(super) fn parse_https_url(s: &str) -> Option<Url> {
     Url::parse(&normalize_asset(s)?).ok()
 }
 
+/// 1-based `?p=N` multi-part video selector from a Bilibili video URL.
+pub(super) fn parse_video_page(url: &Url) -> Option<usize> {
+    url.query_pairs()
+        .find(|(k, _)| k == "p")
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .filter(|&p| p >= 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

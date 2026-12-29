@@ -106,17 +106,23 @@ pub(super) struct SyndicationTweet {
     #[serde(default, rename = "__typename")]
     typename: Option<String>,
     #[serde(default)]
+    id_str: Option<String>,
+    #[serde(default)]
     text: Option<String>,
     #[serde(default, alias = "possiblySensitive")]
     possibly_sensitive: bool,
     #[serde(default)]
     user: Option<TweetUser>,
+    #[serde(default)]
+    entities: Option<SyndicationEntities>,
     #[serde(default, rename = "mediaDetails")]
     media_details: Vec<MediaDetail>,
     #[serde(default)]
     photos: Vec<PhotoItem>,
     #[serde(default)]
     video: Option<VideoBlock>,
+    #[serde(default)]
+    quoted_tweet: Option<Box<SyndicationTweet>>,
     #[serde(default, alias = "favoriteCount")]
     favorite_count: Option<u64>,
     #[serde(default, alias = "retweetCount")]
@@ -129,6 +135,28 @@ pub(super) struct SyndicationTweet {
     views: Option<Value>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SyndicationEntities {
+    #[serde(default)]
+    urls: Vec<SyndicationUrlEntity>,
+    #[serde(default)]
+    media: Vec<SyndicationMediaEntity>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyndicationUrlEntity {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    expanded_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyndicationMediaEntity {
+    #[serde(default)]
+    url: String,
+}
+
 impl SyndicationTweet {
     pub(super) fn is_tombstone(&self) -> bool {
         self.typename.as_deref().is_some_and(|t| {
@@ -136,11 +164,48 @@ impl SyndicationTweet {
         })
     }
 
-    pub(super) fn into_tweet(self) -> Tweet {
+    pub(super) fn into_tweet(mut self) -> Tweet {
+        let quoted = self.quoted_tweet.take().filter(|q| !q.is_tombstone());
+        let quoted_id = quoted.as_ref().and_then(|q| q.id_str.clone());
+        let outer = self.into_single_tweet(quoted_id.as_deref());
+        if let Some(q) = quoted {
+            super::merge_quoted_tweet(outer, q.into_single_tweet(None))
+        } else {
+            outer
+        }
+    }
+
+    fn into_single_tweet(self, quoted_id: Option<&str>) -> Tweet {
         let has_attachments =
             !self.media_details.is_empty() || !self.photos.is_empty() || self.video.is_some();
         let mut media = Vec::new();
+        let mut strip_urls = Vec::new();
+        let mut url_pairs = Vec::new();
+
+        if let Some(entities) = &self.entities {
+            for u in &entities.urls {
+                if super::is_quoted_status_url(&u.expanded_url, quoted_id) {
+                    if !u.url.is_empty() {
+                        strip_urls.push(u.url.clone());
+                    }
+                    if !u.expanded_url.is_empty() {
+                        strip_urls.push(u.expanded_url.clone());
+                    }
+                } else if !u.url.is_empty() && !u.expanded_url.is_empty() {
+                    url_pairs.push((u.url.clone(), u.expanded_url.clone()));
+                }
+            }
+            for m in &entities.media {
+                if !m.url.is_empty() {
+                    strip_urls.push(m.url.clone());
+                }
+            }
+        }
+
         for detail in &self.media_details {
+            if let Some(u) = detail.url.as_deref().filter(|s| !s.is_empty()) {
+                strip_urls.push(u.to_string());
+            }
             if let Some(item) = detail.to_raw() {
                 media.push(item);
             }
@@ -163,8 +228,11 @@ impl SyndicationTweet {
                 url,
             });
         }
+        let text = self
+            .text
+            .map(|raw| super::clean_tweet_text(&raw, &url_pairs, &strip_urls));
         Tweet {
-            text: self.text,
+            text,
             name: self.user.as_ref().and_then(|u| u.name.clone()),
             screen_name: self.user.as_ref().and_then(|u| u.screen_name.clone()),
             nsfw: self.possibly_sensitive,
@@ -195,6 +263,8 @@ pub(super) struct TweetUser {
 pub(super) struct MediaDetail {
     #[serde(default, rename = "type")]
     kind: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
     #[serde(default)]
     media_url_https: Option<String>,
     #[serde(default, alias = "videoInfo")]

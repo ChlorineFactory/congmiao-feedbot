@@ -7,7 +7,7 @@ use super::graphql::{
     GQL_TWEET_FEATURES, api_headers, graphql_json, graphql_url, unwrap_visibility,
 };
 use super::is_x_host;
-use feedbot_core::extract::{ExtractCtx, ExtractError, FeedEntry, HttpRequest};
+use feedbot_core::extract::{ExtractCtx, ExtractError, FeedEntry, FeedPage, HttpRequest};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -71,12 +71,12 @@ pub(super) fn parse_profile(url: &Url) -> Option<String> {
 }
 
 impl XExtractor {
-    pub(super) async fn profile_feed(
+    pub(super) async fn profile_feed_page(
         &self,
         ctx: &ExtractCtx,
         screen_name: &str,
         cookie: &str,
-    ) -> Result<Vec<FeedEntry>, ExtractError> {
+    ) -> Result<FeedPage, ExtractError> {
         let user_id = self.user_id(ctx, screen_name, cookie).await?;
         let variables = json!({
             "userId": user_id,
@@ -94,9 +94,11 @@ impl XExtractor {
             &timeline_features(),
             Some(GQL_MEDIA_TOGGLES),
         )?;
-        let res = graphql_get(ctx, url, cookie)
-            .await
-            .and_then(|json| media_entries(&json, &user_id, screen_name));
+        let res = graphql_get(ctx, url, cookie).await.and_then(|json| {
+            let entries = media_entries(&json, &user_id, screen_name)?;
+            let title = Some(profile_title(&json, &user_id, screen_name));
+            Ok(FeedPage { title, entries })
+        });
         if res.is_err() {
             self.lock_user_ids()
                 .remove(&screen_name.to_ascii_lowercase());
@@ -191,6 +193,34 @@ fn media_entries(
             })
         })
         .collect()
+}
+
+fn profile_title(json: &Value, user_id: &str, screen_name: &str) -> String {
+    if let Some(instructions) = json
+        .pointer("/data/user/result/timeline/timeline/instructions")
+        .or_else(|| json.pointer("/data/user/result/timeline_v2/timeline/instructions"))
+    {
+        let mut tweets = Vec::new();
+        collect_tweets(instructions, &mut tweets);
+        for raw in tweets {
+            let Some(tweet) = unwrap_visibility(raw) else {
+                continue;
+            };
+            let author = json_str(tweet, "/core/user_results/result/rest_id")
+                .or_else(|| json_str(tweet, "/legacy/user_id_str"));
+            if author != Some(user_id) {
+                continue;
+            }
+            if let Some(name) = json_str(tweet, "/core/user_results/result/legacy/name")
+                .or_else(|| json_str(tweet, "/core/user_results/result/core/name"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return format!("{name} (@{screen_name})");
+            }
+        }
+    }
+    format!("@{screen_name}")
 }
 
 fn collect_tweets<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {

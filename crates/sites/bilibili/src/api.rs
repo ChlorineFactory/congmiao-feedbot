@@ -6,18 +6,19 @@ use super::dynamic::{
     OpusProjection, apply_opus, dynamic_from_item, embedded_url, needs_opus, opus_from_item,
     pictures_from_dynamic, source_id,
 };
-use super::links::{av_digits, is_bvid, parse_target};
+use super::links::{av_digits, is_bvid, parse_target, parse_video_page};
 use super::video::extracted_from_view;
 use super::wbi::{self, WbiKey};
 use super::{BilibiliExtractor, BilibiliTarget};
 use feedbot_core::extract::{ExtractCtx, ExtractError, Extracted, HttpRequest};
+use feedbot_core::options::OptionValue;
 use http::{HeaderMap, HeaderValue, header};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Instant;
 use url::Url;
 
-use feedbot_site_common::{BROWSER_UA, is_digits, json_str, json_u64};
+use feedbot_site_common::{BROWSER_UA, is_digits, json_str, json_u64, select_pages};
 
 const ACCEPT: &str = "application/json, text/plain, */*";
 const ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
@@ -29,6 +30,7 @@ impl BilibiliExtractor {
         ctx: &ExtractCtx,
         bvid: Option<&str>,
         aid: Option<&str>,
+        url_page: Option<usize>,
         cookie: Option<&str>,
         options: &feedbot_core::options::OptionValues,
     ) -> Result<Extracted, ExtractError> {
@@ -61,7 +63,7 @@ impl BilibiliExtractor {
             .get("data")
             .cloned()
             .ok_or_else(|| ExtractError::Failed("视频详情缺少 data".into()))?;
-        extracted_from_view(self, ctx, data, cookie, options).await
+        extracted_from_view(self, ctx, data, url_page, cookie, options).await
     }
 
     pub(super) async fn extract_bangumi(
@@ -91,9 +93,11 @@ impl BilibiliExtractor {
             .await?;
         let bvid = bangumi_episode_bvid(&root, key, digits)?;
         let mut extracted = self
-            .extract_video(ctx, Some(&bvid), None, cookie, options)
+            .extract_video(ctx, Some(&bvid), None, None, cookie, options)
             .await?;
-        extracted.origin_label = Some("原番");
+        if extracted.origin_label.is_none() {
+            extracted.origin_label = Some("原番");
+        }
         Ok(extracted)
     }
 
@@ -151,13 +155,17 @@ impl BilibiliExtractor {
         {
             apply_opus(&mut extracted, opus, &item);
         }
+        let mut used_nested = false;
         if pictures_from_dynamic(source_dynamic).is_empty()
             && let Some(url) =
                 embedded_url(source_dynamic.pointer("/major").unwrap_or(&Value::Null))
             && let Ok(parsed) = Url::parse(&url)
             && let Some(target) = parse_target(&parsed)
-            && let Ok(nested) = self.extract_nested(ctx, target, cookie, options).await
+            && let Ok(nested) = self
+                .extract_nested(ctx, target, parse_video_page(&parsed), cookie, options)
+                .await
         {
+            used_nested = true;
             if extracted.title.as_deref().is_none_or(str::is_empty) {
                 extracted.title = nested.title;
             }
@@ -174,6 +182,15 @@ impl BilibiliExtractor {
                 extracted.items = nested.items;
             }
         }
+        if !used_nested
+            && !extracted.items.is_empty()
+            && let Some(OptionValue::IntRange { start, end }) = options.get("p")
+        {
+            extracted.items = select_pages(extracted.items, Some((*start, *end)));
+            if extracted.items.is_empty() {
+                return Err(ExtractError::Failed("没有符合条件的页".into()));
+            }
+        }
         Ok(extracted)
     }
 
@@ -181,18 +198,19 @@ impl BilibiliExtractor {
         &self,
         ctx: &ExtractCtx,
         target: BilibiliTarget,
+        url_page: Option<usize>,
         cookie: Option<&str>,
         options: &feedbot_core::options::OptionValues,
     ) -> Result<Extracted, ExtractError> {
         match target {
             BilibiliTarget::Video(id) => {
-                self.extract_video(ctx, Some(&id), None, cookie, options)
+                self.extract_video(ctx, Some(&id), None, url_page, cookie, options)
                     .await
             }
             BilibiliTarget::Bangumi(id) => self.extract_bangumi(ctx, &id, cookie, options).await,
             BilibiliTarget::Live(room) => self.extract_live(ctx, &room, cookie).await,
             BilibiliTarget::Audio(id) => self.extract_audio(ctx, &id, cookie).await,
-            BilibiliTarget::Article(id) => self.extract_article(ctx, &id, cookie).await,
+            BilibiliTarget::Article(id) => self.extract_article(ctx, &id, cookie, options).await,
             BilibiliTarget::Dynamic(_) => Err(ExtractError::Unsupported),
         }
     }
@@ -259,6 +277,7 @@ impl BilibiliExtractor {
         ctx: &ExtractCtx,
         id: &str,
         cookie: Option<&str>,
+        options: &feedbot_core::options::OptionValues,
     ) -> Result<Extracted, ExtractError> {
         let cv = id.trim_start_matches(|c: char| !c.is_ascii_digit());
         let root = self
@@ -274,7 +293,16 @@ impl BilibiliExtractor {
                 cookie,
             )
             .await?;
-        article_from_api(cv, &root, &media_headers(cookie)?)
+        let mut extracted = article_from_api(cv, &root, &media_headers(cookie)?)?;
+        if !extracted.items.is_empty()
+            && let Some(OptionValue::IntRange { start, end }) = options.get("p")
+        {
+            extracted.items = select_pages(extracted.items, Some((*start, *end)));
+            if extracted.items.is_empty() {
+                return Err(ExtractError::Failed("没有符合条件的页".into()));
+            }
+        }
+        Ok(extracted)
     }
 
     pub(super) async fn api_json(
@@ -969,5 +997,179 @@ mod tests {
         );
         assert_eq!(extracted.items.len(), 1);
         assert_eq!(extracted.items[0].id, "live_654321");
+    }
+
+    #[tokio::test]
+    async fn multi_part_video_url_param_range_audio_and_part_cap() {
+        let pages: Vec<serde_json::Value> = (1..=12)
+            .map(|n| json!({ "cid": 100 + n, "page": n, "part": format!("第{n}讲") }))
+            .collect();
+        let http = Arc::new(
+            base()
+                .json(
+                    "api.bilibili.com/x/web-interface/view",
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "bvid": "BV1xx411c7mD",
+                            "cid": 101,
+                            "title": "Rust 教程",
+                            "pic": "https://i0.hdslb.com/cover.jpg",
+                            "owner": { "mid": 2, "name": "UP主" },
+                            "pages": pages
+                        }
+                    }),
+                )
+                .json(
+                    "api.bilibili.com/x/player/playurl",
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "dash": {
+                                "video": [{ "baseUrl": "https://upos.example/v.m4s", "height": 720, "codecid": 7 }],
+                                "audio": [
+                                    { "baseUrl": "https://upos.example/a_low.m4s", "bandwidth": 64_000 },
+                                    { "baseUrl": "https://upos.example/a_hi.m4s", "bandwidth": 192_000 }
+                                ]
+                            }
+                        }
+                    }),
+                ),
+        );
+        let ext = extractor(&http);
+
+        // `?p=3` selects part 3 with isolated canonical URL and part title.
+        let p3 = ext
+            .extract(
+                &http.ctx(),
+                &request(
+                    "bilibili",
+                    "https://www.bilibili.com/video/BV1xx411c7mD?p=3",
+                    ext.resolve_options(&OptionValues::new(), &[]).unwrap(),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            p3.canonical_url.as_str(),
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=3"
+        );
+        assert_eq!(p3.title.as_deref(), Some("Rust 教程 (P3 第3讲)"));
+        assert_eq!(p3.items.len(), 1);
+        assert_eq!(p3.items[0].id, "BV1xx411c7mD_p3");
+        assert!(
+            http.last("api.bilibili.com/x/player/playurl")
+                .url
+                .query()
+                .unwrap()
+                .contains("cid=103")
+        );
+
+        // `+p:2-3` overrides `?p=` and extracts 2 parts.
+        let range = ext
+            .extract(
+                &http.ctx(),
+                &request(
+                    "bilibili",
+                    "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
+                    ext.resolve_options(&OptionValues::new(), &["+p:2-3".into()])
+                        .unwrap(),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range.title.as_deref(), Some("Rust 教程 (P2-P3)"));
+        assert_eq!(range.items.len(), 2);
+
+        // `+a` extracts highest-bitrate DASH audio track as `.m4a` with `原曲` label.
+        let audio = ext
+            .extract(
+                &http.ctx(),
+                &request(
+                    "bilibili",
+                    "https://www.bilibili.com/video/BV1xx411c7mD?p=2",
+                    ext.resolve_options(&OptionValues::new(), &["+a".into()])
+                        .unwrap(),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(audio.origin_label, Some("原曲"));
+        assert_eq!(audio.items[0].kind, feedbot_core::extract::MediaKind::Audio);
+        assert_eq!(
+            audio.items[0].filename.as_deref(),
+            Some("Rust 教程 (P2 第2讲).m4a")
+        );
+        let MediaSource::Streams {
+            stream,
+            audio: None,
+            ..
+        } = &audio.items[0].source
+        else {
+            panic!("{:?}", audio.items[0].source);
+        };
+        assert_eq!(stream.urls[0].as_str(), "https://upos.example/a_hi.m4s");
+
+        // `+p:1-11` exceeds the 10-part cap.
+        let over_cap = ext
+            .extract(
+                &http.ctx(),
+                &request(
+                    "bilibili",
+                    "https://www.bilibili.com/video/BV1xx411c7mD",
+                    ext.resolve_options(&OptionValues::new(), &["+p:1-11".into()])
+                        .unwrap(),
+                    None,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(over_cap, ExtractError::Failed(m) if m.contains("最多提取 10 个")));
+    }
+
+    #[tokio::test]
+    async fn dynamic_photo_page_selection_filters_images() {
+        let http = Arc::new(base().json(
+            "api.bilibili.com/x/polymer/web-dynamic/v1/detail",
+            json!({
+                "code": 0,
+                "data": {
+                    "item": {
+                        "id_str": "700",
+                        "modules": {
+                            "module_author": { "name": "画师", "mid": 9 },
+                            "module_dynamic": {
+                                "desc": { "text": "九宫格" },
+                                "major": {
+                                    "draw": {
+                                        "items": [
+                                            { "src": "https://i0.hdslb.com/1.jpg" },
+                                            { "src": "https://i0.hdslb.com/2.jpg" },
+                                            { "src": "https://i0.hdslb.com/3.jpg" }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        ));
+        let ext = extractor(&http);
+        let opts = ext
+            .resolve_options(&OptionValues::new(), &["+p:2".into()])
+            .unwrap();
+        let extracted = ext
+            .extract(
+                &http.ctx(),
+                &request("bilibili", "https://t.bilibili.com/700", opts, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(extracted.items.len(), 1);
+        assert_eq!(extracted.items[0].id, "700_1");
     }
 }

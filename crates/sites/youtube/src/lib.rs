@@ -8,10 +8,13 @@ use feedbot_core::auth::{
 };
 use feedbot_core::extract::{
     Engagement, ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, FeedEntry,
-    MediaItem, MediaKind, MediaSource,
+    FeedPage, MediaItem, MediaKind, MediaSource,
 };
 use feedbot_core::media::Ytdlp;
-use feedbot_core::options::{OptionDef, OptionDefault, OptionKind, OptionSpec, OptionValue};
+use feedbot_core::options::{
+    OPT_AUDIO, OPT_SILENT, OPT_SPOILER, OptionDef, OptionDefault, OptionKind, OptionSpec,
+    OptionValue,
+};
 use feedbot_core::{Present, SiteMeta};
 use http::HeaderMap;
 use serde_json::Value;
@@ -36,16 +39,11 @@ const SPEC: OptionSpec = OptionSpec {
             },
             default: Some(OptionDefault::Enum("1080")),
             affects_output: true,
-            desc: "视频最高高度。YouTube Music 始终取 bestaudio",
+            desc: "视频最高高度。YouTube Music 或 +a 始终取 bestaudio",
         },
-        OptionDef {
-            name: "sp",
-            aliases: &["spoiler"],
-            kind: OptionKind::Flag,
-            default: None,
-            affects_output: false,
-            desc: "Telegram 遮罩。默认关，+sp 打开，-sp 关闭",
-        },
+        OPT_AUDIO,
+        OPT_SPOILER,
+        OPT_SILENT,
     ],
 };
 
@@ -66,15 +64,17 @@ const META: SiteMeta = SiteMeta {
     name: "YouTube",
     aliases: &["yt", "ytb", "ytbm"],
     priority: 60,
-    kinds: &["视频", "音频", "直播封面"],
+    kinds: &["视频", "Shorts", "音频", "直播封面"],
     examples: &[
         "/watch?v={id}",
+        "/shorts/{id}",
         "youtu.be/{id}",
         "music.youtube.com/watch?v={id}",
         "/live/{id}",
     ],
     feed_examples: &[
         "youtube.com/@{handle}",
+        "/@{handle}/shorts",
         "/channel/{id}",
         "/playlist?list={id}",
     ],
@@ -107,11 +107,11 @@ impl Extractor for YoutubeExtractor {
         is_youtube_host(url).then(|| feed_url(url)).flatten()
     }
 
-    async fn feed(
+    async fn feed_page(
         &self,
         ctx: &ExtractCtx,
         req: &ExtractRequest,
-    ) -> Result<Vec<FeedEntry>, ExtractError> {
+    ) -> Result<FeedPage, ExtractError> {
         let url = feed_url(&req.url).ok_or(ExtractError::Unsupported)?;
         let cookies = cookie_from_req(req);
         let json = ctx
@@ -119,7 +119,18 @@ impl Extractor for YoutubeExtractor {
             .probe_playlist(&url, cookies.as_deref(), FEED_LIMIT)
             .await
             .map_err(map_ytdlp)?;
-        feed_entries(&json)
+        Ok(FeedPage {
+            title: feed_title(&url, &json),
+            entries: feed_entries(&json)?,
+        })
+    }
+
+    async fn feed(
+        &self,
+        ctx: &ExtractCtx,
+        req: &ExtractRequest,
+    ) -> Result<Vec<FeedEntry>, ExtractError> {
+        Ok(self.feed_page(ctx, req).await?.entries)
     }
 
     async fn extract(
@@ -158,6 +169,7 @@ fn extracted_from_probe(
         .unwrap_or(false)
         || live_status == "is_live";
     let music = is_music_host(page_url);
+    let want_audio = music || options.flag("a");
     let title = json
         .get("title")
         .and_then(Value::as_str)
@@ -225,7 +237,7 @@ fn extracted_from_probe(
             filename: Some(filename),
             cover: None,
         }
-    } else if music {
+    } else if want_audio {
         let stem = media_filename_stem(title.as_deref().unwrap_or_default());
         let filename = if stem.is_empty() {
             format!("youtube-{id}.m4a")
@@ -273,7 +285,7 @@ fn extracted_from_probe(
         is_live,
         origin_label: if is_live {
             Some("直播间")
-        } else if music {
+        } else if want_audio {
             Some("原曲")
         } else {
             None
@@ -357,7 +369,7 @@ fn parse_video_id(url: &Url) -> Option<String> {
     let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segs
         .first()
-        .is_some_and(|s| matches!(*s, "shorts" | "playlist" | "channel") || s.starts_with('@'))
+        .is_some_and(|s| matches!(*s, "playlist" | "channel") || s.starts_with('@'))
     {
         return None;
     }
@@ -375,7 +387,7 @@ fn parse_video_id(url: &Url) -> Option<String> {
         }
     }
     for pair in segs.windows(2) {
-        if matches!(pair[0], "embed" | "live" | "v") && is_video_id(pair[1]) {
+        if matches!(pair[0], "embed" | "live" | "v" | "shorts") && is_video_id(pair[1]) {
             return Some(pair[1].to_string());
         }
     }
@@ -423,9 +435,14 @@ fn feed_url(url: &Url) -> Option<Url> {
             let handle = handle.to_ascii_lowercase();
             Url::parse(&format!("https://www.youtube.com/{handle}/videos")).ok()
         }
-        [handle, "streams"] if handle.starts_with('@') && handle.len() > 1 => {
+        [handle, tab]
+            if handle.starts_with('@')
+                && handle.len() > 1
+                && (tab.eq_ignore_ascii_case("streams") || tab.eq_ignore_ascii_case("shorts")) =>
+        {
             let handle = handle.to_ascii_lowercase();
-            Url::parse(&format!("https://www.youtube.com/{handle}/streams")).ok()
+            let tab = tab.to_ascii_lowercase();
+            Url::parse(&format!("https://www.youtube.com/{handle}/{tab}")).ok()
         }
         ["channel" | "c" | "user", name] | ["channel" | "c" | "user", name, "videos"]
             if !name.is_empty() =>
@@ -433,11 +450,44 @@ fn feed_url(url: &Url) -> Option<Url> {
             let kind = segs[0];
             Url::parse(&format!("https://www.youtube.com/{kind}/{name}/videos")).ok()
         }
-        ["channel" | "c" | "user", name, "streams"] if !name.is_empty() => {
+        ["channel" | "c" | "user", name, tab]
+            if !name.is_empty()
+                && (tab.eq_ignore_ascii_case("streams") || tab.eq_ignore_ascii_case("shorts")) =>
+        {
             let kind = segs[0];
-            Url::parse(&format!("https://www.youtube.com/{kind}/{name}/streams")).ok()
+            let tab = tab.to_ascii_lowercase();
+            Url::parse(&format!("https://www.youtube.com/{kind}/{name}/{tab}")).ok()
         }
         _ => None,
+    }
+}
+
+fn feed_title(feed_url: &Url, json: &Value) -> Option<String> {
+    let pick = |key: &str| {
+        json.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if feed_url.path() == "/playlist" {
+        pick("title")
+            .or_else(|| pick("channel"))
+            .or_else(|| pick("uploader"))
+    } else {
+        let base = pick("channel")
+            .or_else(|| pick("uploader"))
+            .or_else(|| pick("title"))?;
+        if feed_url.path().ends_with("/shorts") && !base.contains("Shorts") {
+            Some(format!("{base} (Shorts)"))
+        } else if feed_url.path().ends_with("/streams")
+            && !base.contains("Live")
+            && !base.contains("直播")
+        {
+            Some(format!("{base} (直播)"))
+        } else {
+            Some(base)
+        }
     }
 }
 
@@ -707,7 +757,7 @@ mod tests {
                 .matches(&url("https://youtube.com/watch?v=jNQXAC9IVRw"))
         );
         assert!(
-            !YoutubeExtractor::new(Arc::new(feedbot_site_common::NoYtdlp))
+            YoutubeExtractor::new(Arc::new(feedbot_site_common::NoYtdlp))
                 .matches(&url("https://youtube.com/shorts/jNQXAC9IVRw"))
         );
         assert!(
@@ -1022,6 +1072,61 @@ mod tests {
                 .as_str(),
                 "https://www.youtube.com/playlist?list=PL1%26extra%3D1"
             );
+            assert_eq!(
+                feed_url(&url("https://www.youtube.com/@Jawed/Shorts"))
+                    .unwrap()
+                    .as_str(),
+                "https://www.youtube.com/@jawed/shorts"
+            );
+            assert_eq!(
+                feed_url(&url("https://www.youtube.com/channel/UC123/shorts"))
+                    .unwrap()
+                    .as_str(),
+                "https://www.youtube.com/channel/UC123/shorts"
+            );
+        }
+
+        #[tokio::test]
+        async fn shorts_audio_flag_and_feed_page_title() {
+            let ytdlp = Arc::new(FakeYtdlp::new(json!({
+                "title": "Short Song",
+                "channel": "Creator",
+                "entries": [{ "id": "jNQXAC9IVRw" }]
+            })));
+            let ext = YoutubeExtractor::new(ytdlp.clone());
+            let extracted = ext
+                .extract(
+                    &ytdlp.ctx(),
+                    &request(
+                        "youtube",
+                        "https://www.youtube.com/shorts/jNQXAC9IVRw",
+                        options(&ext, &["+a"]),
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(extracted.items[0].kind, MediaKind::Audio);
+            assert_eq!(extracted.origin_label, Some("原曲"));
+            assert_eq!(
+                extracted.items[0].filename.as_deref(),
+                Some("Short Song.m4a")
+            );
+
+            let page = ext
+                .feed_page(
+                    &ytdlp.ctx(),
+                    &request(
+                        "youtube",
+                        "https://www.youtube.com/@creator/shorts",
+                        OptionValues::new(),
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.title.as_deref(), Some("Creator (Shorts)"));
+            assert_eq!(page.entries.len(), 1);
         }
 
         #[test]
