@@ -90,8 +90,11 @@ impl BilibiliExtractor {
             )
             .await?;
         let bvid = bangumi_episode_bvid(&root, key, digits)?;
-        self.extract_video(ctx, Some(&bvid), None, cookie, options)
-            .await
+        let mut extracted = self
+            .extract_video(ctx, Some(&bvid), None, cookie, options)
+            .await?;
+        extracted.origin_label = Some("原番");
+        Ok(extracted)
     }
 
     pub(super) async fn extract_live(

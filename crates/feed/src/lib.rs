@@ -86,6 +86,7 @@ impl PollError {
             Self::Extract(ExtractError::Network(_)) => "network",
             Self::Extract(ExtractError::Failed(_)) => "extract_failed",
             Self::Extract(ExtractError::Options(_)) => "invalid_options",
+            Self::Extract(ExtractError::Filtered(_)) => "filtered",
             Self::Extract(ExtractError::Unsupported) => "unsupported",
             Self::Store(error) => store_error_kind(error),
             Self::Enqueue(_) => "enqueue",

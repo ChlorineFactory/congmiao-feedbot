@@ -119,6 +119,19 @@ async fn process_job(
             Err(e) => break e,
         }
     };
+    if let Some(ExtractError::Filtered(reason)) = err.downcast_ref::<ExtractError>() {
+        if job.message_id == 0 {
+            let _ = app.store.set_state(job.id, JobState::Done, None).await;
+            presence.stop().await;
+        } else {
+            let _ = app
+                .store
+                .set_state(job.id, JobState::Cancelled, Some(reason))
+                .await;
+            presence.fail(&format!("已按参数跳过：{reason}")).await;
+        }
+        return Ok(());
+    }
     if let Some(origin) = &job.feed_origin {
         if matches!(
             err.downcast_ref::<ExtractError>(),
@@ -259,6 +272,7 @@ fn job_failure_kind(error: &anyhow::Error) -> &'static str {
             ExtractError::Network(_) => "extract_network",
             ExtractError::Failed(_) => "extract_failed",
             ExtractError::Options(_) => "extract_options",
+            ExtractError::Filtered(_) => "filtered",
             ExtractError::Unsupported => "unsupported_link",
         };
     }
@@ -344,6 +358,8 @@ async fn run_once(app: &App, job: &QueuedJob, presence: &mut Presence) -> anyhow
     drop(extract_permit);
 
     let spoiler = media_spoiler(&options, extracted.nsfw);
+    let force_document = options.flag("doc");
+    let silent = options.flag("silent");
     let present = extractor.present();
     let total_items = extracted.items.len();
     info!(
@@ -355,6 +371,7 @@ async fn run_once(app: &App, job: &QueuedJob, presence: &mut Presence) -> anyhow
         bot: &app.bot,
         chat: ChatId(job.chat_id),
         reply: reply_params(job),
+        silent,
     };
 
     if total_items == 0 {
@@ -405,6 +422,7 @@ async fn run_once(app: &App, job: &QueuedJob, presence: &mut Presence) -> anyhow
         initial_upload_bytes,
         prepare::telegram_photo_max_bytes(&app.pipeline.media),
         has_cred,
+        force_document,
     );
     if let Some(key) = source_key.as_deref() {
         let hits = app.store.get_cache_all(key).await?;
@@ -462,7 +480,7 @@ async fn run_once(app: &App, job: &QueuedJob, presence: &mut Presence) -> anyhow
     let retry_items = (app.pipeline.media.max_upload_bytes() > TELEGRAM_CLOUD_MAX_UPLOAD_BYTES)
         .then(|| extracted.items.clone());
     let items = std::mem::take(&mut extracted.items);
-    let (mut prepared, mut skipped) = prepare_all(app, items, dir.path()).await?;
+    let (mut prepared, mut skipped) = prepare_all(app, items, dir.path(), force_document).await?;
     info!(
         prepared = prepared.len(),
         skipped = skipped.len(),
@@ -522,9 +540,11 @@ async fn run_once(app: &App, job: &QueuedJob, presence: &mut Presence) -> anyhow
                 app.pipeline.media.max_upload_bytes(),
                 prepare::telegram_photo_max_bytes(&app.pipeline.media),
                 has_cred,
+                force_document,
             );
             advance(app, job, JobState::Downloading).await?;
-            let (reprepared, reskipped) = prepare_all(app, items, &retry_dir).await?;
+            let (reprepared, reskipped) =
+                prepare_all(app, items, &retry_dir, force_document).await?;
             prepared = reprepared;
             skipped = reskipped;
             advance(app, job, JobState::Uploading).await?;
@@ -589,20 +609,25 @@ fn media_cache_key(
     max_upload_bytes: u64,
     max_photo_bytes: u64,
     has_cred: bool,
+    force_document: bool,
 ) -> Option<String> {
-    if extracted.items.iter().any(|item| {
-        item.id.starts_with("live_")
-            || item
-                .filename
-                .as_deref()
-                .is_some_and(|f| f.starts_with("live."))
-    }) {
+    if extracted.is_live
+        || extracted.items.iter().any(|item| {
+            item.id.starts_with("live_")
+                || item
+                    .filename
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with("live."))
+        })
+    {
         return None;
     }
     let base = OptionValues::cache_key(extracted.canonical_url.as_str(), spec, options);
     let auth = if has_cred { "auth" } else { "anon" };
     let items_fp = feedbot_core::items_fingerprint(&extracted.items);
-    let photo_suffix = if extracted
+    let photo_suffix = if force_document {
+        "-doc".to_string()
+    } else if extracted
         .items
         .iter()
         .any(|item| item.kind == MediaKind::Photo)
@@ -713,6 +738,8 @@ mod tests {
             tags: Vec::new(),
             nsfw: false,
             ai: false,
+            is_live: false,
+            origin_label: None,
             engagement: None,
             items: vec![feedbot_core::MediaItem {
                 id: id.into(),
@@ -733,12 +760,19 @@ mod tests {
         let opts = OptionValues::new();
         let ex = sample_extracted("v1", MediaKind::Video, Some("v.mp4"));
 
-        let anon = media_cache_key(&ex, spec, &opts, 50_000, 10_000, false).unwrap();
-        let auth = media_cache_key(&ex, spec, &opts, 50_000, 10_000, true).unwrap();
+        let anon = media_cache_key(&ex, spec, &opts, 50_000, 10_000, false, false).unwrap();
+        let auth = media_cache_key(&ex, spec, &opts, 50_000, 10_000, true, false).unwrap();
         assert_ne!(anon, auth);
 
-        let bigger_limit = media_cache_key(&ex, spec, &opts, 100_000, 10_000, false).unwrap();
+        let bigger_limit =
+            media_cache_key(&ex, spec, &opts, 100_000, 10_000, false, false).unwrap();
         assert_ne!(anon, bigger_limit);
+
+        let photo_ex = sample_extracted("p1", MediaKind::Photo, Some("p.png"));
+        let as_photo =
+            media_cache_key(&photo_ex, spec, &opts, 50_000, 10_000, false, false).unwrap();
+        let as_doc = media_cache_key(&photo_ex, spec, &opts, 50_000, 10_000, false, true).unwrap();
+        assert_ne!(as_photo, as_doc);
 
         let changed_item = media_cache_key(
             &sample_extracted("v2", MediaKind::Video, Some("v.mp4")),
@@ -747,15 +781,20 @@ mod tests {
             50_000,
             10_000,
             false,
+            false,
         )
         .unwrap();
         assert_ne!(anon, changed_item);
 
+        let mut live_flag = sample_extracted("room1", MediaKind::Photo, Some("cover.jpg"));
+        live_flag.is_live = true;
+        assert!(media_cache_key(&live_flag, spec, &opts, 50_000, 10_000, false, false).is_none());
+
         let live_id = sample_extracted("live_123", MediaKind::Photo, Some("cover.jpg"));
-        assert!(media_cache_key(&live_id, spec, &opts, 50_000, 10_000, false).is_none());
+        assert!(media_cache_key(&live_id, spec, &opts, 50_000, 10_000, false, false).is_none());
 
         let live_file = sample_extracted("yt", MediaKind::Photo, Some("live.webp"));
-        assert!(media_cache_key(&live_file, spec, &opts, 50_000, 10_000, false).is_none());
+        assert!(media_cache_key(&live_file, spec, &opts, 50_000, 10_000, false, false).is_none());
     }
 
     #[test]

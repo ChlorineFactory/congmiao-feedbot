@@ -14,7 +14,7 @@ pub use auth::{
 };
 pub use extract::{
     Engagement, ExtractCtx, ExtractError, ExtractRequest, Extracted, Extractor, ExtractorLookup,
-    FeedEntry, HttpClient, HttpMethod, HttpRequest, HttpResponse, MediaItem, MediaKind,
+    FeedEntry, FeedPage, HttpClient, HttpMethod, HttpRequest, HttpResponse, MediaItem, MediaKind,
     MediaSource, RequesterInfo, Scope, SiteMeta, UgoiraFrame, items_fingerprint,
 };
 pub use job::{
@@ -26,8 +26,9 @@ pub use media::{
     Ytdlp, YtdlpSpec,
 };
 pub use options::{
-    OptionDef, OptionDefault, OptionError, OptionKind, OptionSpec, OptionValue, OptionValues,
-    apply_to_layer, fold_fullwidth, merge_layers, parse_tokens, split_option_tokens,
+    OPT_AUDIO, OPT_DOCUMENT, OPT_SILENT, OPT_SPOILER, OptionDef, OptionDefault, OptionError,
+    OptionKind, OptionSpec, OptionValue, OptionValues, apply_to_layer, fold_fullwidth,
+    merge_layers, parse_tokens, split_option_tokens,
 };
 pub use present::{Caption, CaptionPage, MediaAction, Present};
 pub use repo::{

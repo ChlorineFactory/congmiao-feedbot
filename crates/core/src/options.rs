@@ -71,6 +71,46 @@ pub struct OptionDef {
     pub desc: &'static str,
 }
 
+/// Shared `+sp` / `+spoiler` flag definition.
+pub const OPT_SPOILER: OptionDef = OptionDef {
+    name: "sp",
+    aliases: &["spoiler"],
+    kind: OptionKind::Flag,
+    default: None,
+    affects_output: false,
+    desc: "Telegram 遮罩。敏感内容默认开，+sp 打开，-sp 关闭",
+};
+
+/// Shared `+doc` / `+raw` flag definition for lossless original image delivery.
+pub const OPT_DOCUMENT: OptionDef = OptionDef {
+    name: "doc",
+    aliases: &["raw", "file"],
+    kind: OptionKind::Flag,
+    default: None,
+    affects_output: true,
+    desc: "图片以无损原文件（Document）发送",
+};
+
+/// Shared `+silent` / `+mute` flag definition for quiet Telegram notifications.
+pub const OPT_SILENT: OptionDef = OptionDef {
+    name: "silent",
+    aliases: &["mute"],
+    kind: OptionKind::Flag,
+    default: None,
+    affects_output: false,
+    desc: "静默发送（免打扰通知）",
+};
+
+/// Shared `+a` / `+audio` flag definition for audio-only extraction.
+pub const OPT_AUDIO: OptionDef = OptionDef {
+    name: "a",
+    aliases: &["audio"],
+    kind: OptionKind::Flag,
+    default: None,
+    affects_output: true,
+    desc: "仅提取音频（.m4a 音乐卡片）",
+};
+
 /// Const-friendly default stored on [`OptionDef`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionDefault {

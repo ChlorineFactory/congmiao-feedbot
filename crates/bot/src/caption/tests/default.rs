@@ -28,6 +28,8 @@ fn sample(pages: usize) -> Extracted {
         tags: vec!["cat".into()],
         nsfw: true,
         ai: true,
+        is_live: false,
+        origin_label: None,
         engagement: None,
         items,
     }

@@ -11,6 +11,8 @@ fn extracted() -> Extracted {
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: false,
+        origin_label: None,
         engagement: None,
         items: Vec::new(),
     }
@@ -78,6 +80,31 @@ fn audio_and_document_groups_keep_each_items_caption() {
     };
     assert_eq!(first.caption, caption_for_index(post, 0, 4));
     assert_eq!(second.caption, caption_for_index(post, 1, 4));
+
+    let mut with_author = extracted.clone();
+    with_author.author = Some("周杰伦".into());
+    let mut probed = outgoing(MediaKind::Audio);
+    probed.probe = Some(MediaInfo {
+        duration: Some(std::time::Duration::from_secs(269)),
+        width: None,
+        height: None,
+        video_codec: None,
+        audio_codec: Some("aac".into()),
+        size_bytes: 1024,
+    });
+    let InputMedia::Audio(meta_audio) = input_media(
+        Post {
+            present: Present::Clip { origin: "原片" },
+            extracted: &with_author,
+        },
+        &probed,
+        None,
+        false,
+    ) else {
+        panic!("expected audio");
+    };
+    assert_eq!(meta_audio.performer.as_deref(), Some("周杰伦"));
+    assert_eq!(meta_audio.duration, Some(269));
 
     let document_group = album_media(post, &items, &[2, 3], false);
     let [InputMedia::Document(first), InputMedia::Document(second)] = document_group.as_slice()

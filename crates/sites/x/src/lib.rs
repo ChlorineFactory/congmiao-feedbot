@@ -220,6 +220,8 @@ impl Extractor for XExtractor {
             tags: Vec::new(),
             nsfw: tweet.nsfw,
             ai: false,
+            is_live: false,
+            origin_label: None,
             engagement: tweet.engagement,
             items,
         })

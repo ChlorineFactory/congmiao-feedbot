@@ -333,13 +333,14 @@ impl NeteaseExtractor {
         album: bool,
         cookie: Option<&str>,
     ) -> Result<Extracted, ExtractError> {
-        let (path, name_ptr, cover_ptr, tracks_ptr, canonical) = if album {
+        let (path, name_ptr, cover_ptr, tracks_ptr, canonical, origin_label) = if album {
             (
                 "/album",
                 "/album/name",
                 "/album/picUrl",
                 "/songs",
                 format!("https://music.163.com/#/album?id={id}"),
+                "原专辑",
             )
         } else {
             (
@@ -348,11 +349,15 @@ impl NeteaseExtractor {
                 "/playlist/coverImgUrl",
                 "/playlist/tracks",
                 format!("https://music.163.com/#/playlist?id={id}"),
+                "原歌单",
             )
         };
         let root = self.sidecar_get(ctx, path, &[("id", id)], cookie).await?;
         require_login(&root, &Value::Null)?;
-        collection_from_api(id, &root, name_ptr, cover_ptr, tracks_ptr, &canonical)
+        let mut extracted =
+            collection_from_api(id, &root, name_ptr, cover_ptr, tracks_ptr, &canonical)?;
+        extracted.origin_label = Some(origin_label);
+        Ok(extracted)
     }
 }
 
@@ -382,6 +387,8 @@ pub(crate) fn song_from_api(
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: false,
+        origin_label: Some("原曲"),
         engagement: None,
         items: vec![MediaItem {
             id: id.into(),
@@ -425,6 +432,8 @@ pub(crate) fn mv_from_api(
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: false,
+        origin_label: None,
         engagement: Engagement::packed(json_u64(mv, "/playCount"), None, None, None),
         items: vec![MediaItem {
             id: id.into(),
@@ -498,6 +507,8 @@ pub(crate) fn collection_from_api(
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: false,
+        origin_label: Some("原歌单"),
         engagement: None,
         items,
     })

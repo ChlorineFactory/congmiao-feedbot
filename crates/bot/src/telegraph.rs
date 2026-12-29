@@ -417,6 +417,8 @@ mod tests {
             tags: vec!["tag".into()],
             nsfw: false,
             ai: false,
+            is_live: false,
+            origin_label: None,
             engagement: None,
             items,
         }

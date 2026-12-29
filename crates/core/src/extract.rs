@@ -67,6 +67,9 @@ pub struct Extracted {
     pub tags: Vec<String>,
     pub nsfw: bool,
     pub ai: bool,
+    pub is_live: bool,
+    /// Optional content-specific label overriding the site's default origin button.
+    pub origin_label: Option<&'static str>,
     pub engagement: Option<Engagement>,
     pub items: Vec<MediaItem>,
 }
@@ -139,6 +142,14 @@ pub struct FeedEntry {
     pub url: Url,
 }
 
+/// Result of one subscription poll: optional human-readable source title
+/// (uploader, artist, channel, or playlist name) plus newest-first entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeedPage {
+    pub title: Option<String>,
+    pub entries: Vec<FeedEntry>,
+}
+
 #[derive(Debug, Error)]
 pub enum ExtractError {
     #[error("没有匹配的解析器")]
@@ -151,6 +162,8 @@ pub enum ExtractError {
     Failed(String),
     #[error("参数错误: {0}")]
     Options(#[from] OptionError),
+    #[error("已按过滤规则跳过: {0}")]
+    Filtered(String),
     #[error("不支持的链接")]
     Unsupported,
 }
@@ -339,6 +352,19 @@ pub trait Extractor: Send + Sync {
         _req: &ExtractRequest,
     ) -> Result<Vec<FeedEntry>, ExtractError> {
         Err(ExtractError::Unsupported)
+    }
+
+    /// Like [`Self::feed`], also returning an optional human-readable source
+    /// title for `/subs`. Defaults to [`Self::feed`] with `title: None`.
+    async fn feed_page(
+        &self,
+        ctx: &ExtractCtx,
+        req: &ExtractRequest,
+    ) -> Result<FeedPage, ExtractError> {
+        Ok(FeedPage {
+            title: None,
+            entries: self.feed(ctx, req).await?,
+        })
     }
 
     async fn extract(

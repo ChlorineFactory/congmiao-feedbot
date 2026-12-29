@@ -28,12 +28,16 @@ pub(super) struct Target<'a> {
     pub(super) bot: &'a TgBot,
     pub(super) chat: ChatId,
     pub(super) reply: Option<ReplyParameters>,
+    pub(super) silent: bool,
 }
 
 impl Target<'_> {
     /// An HTML message to this chat, replying to the job's message if any.
     fn message(&self, text: impl Into<String>) -> <TgBot as Requester>::SendMessage {
-        let req = self.bot.send_message(self.chat, text);
+        let req = self
+            .bot
+            .send_message(self.chat, text)
+            .disable_notification(self.silent);
         match &self.reply {
             Some(rp) => req.reply_parameters(rp.clone()),
             None => req,
@@ -211,6 +215,12 @@ pub(super) async fn deliver(
                 let title = (total == 1)
                     .then_some(post.extracted.title.as_deref())
                     .flatten();
+                let performer = post
+                    .extracted
+                    .author
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let msg = send_single(
                     target,
                     &items[i],
@@ -218,6 +228,7 @@ pub(super) async fn deliver(
                     spoiler,
                     markup.as_ref(),
                     title,
+                    performer,
                 )
                 .await
                 .map_err(|source| DeliverError {
@@ -233,7 +244,10 @@ pub(super) async fn deliver(
                     "sending album to Telegram"
                 );
                 let media = album_media(post, items, &idxs, spoiler);
-                let mut req = target.bot.send_media_group(target.chat, media);
+                let mut req = target
+                    .bot
+                    .send_media_group(target.chat, media)
+                    .disable_notification(target.silent);
                 if let Some(rp) = &target.reply {
                     req = req.reply_parameters(rp.clone());
                 }
@@ -265,15 +279,15 @@ fn album_media(
             } else {
                 None
             };
-            input_media(item, caption.as_deref(), spoiler)
+            input_media(post, item, caption.as_deref(), spoiler)
         })
         .collect()
 }
 
-/// Caption, reply target and keyboard setters shared by every `send_*` request.
+/// Caption, reply target, notification mode and keyboard setters shared by every `send_*` request.
 macro_rules! common {
     ($req:expr_2021, $target:expr_2021, $caption:expr_2021, $markup:expr_2021) => {{
-        let mut req = $req;
+        let mut req = $req.disable_notification($target.silent);
         if let Some(c) = $caption {
             req = req.caption(c.to_string());
         }
@@ -294,6 +308,7 @@ async fn send_single(
     spoiler: bool,
     markup: Option<&InlineKeyboardMarkup>,
     title: Option<&str>,
+    performer: Option<&str>,
 ) -> anyhow::Result<Message> {
     let (bot, chat, file) = (target.bot, target.chat, item.file.clone());
     let msg = match item.kind {
@@ -329,6 +344,12 @@ async fn send_single(
             if let Some(title) = title {
                 req = req.title(title);
             }
+            if let Some(performer) = performer {
+                req = req.performer(performer);
+            }
+            if let Some(d) = item.probe.as_ref().and_then(|p| p.duration) {
+                req = req.duration(u32::try_from(d.as_secs()).unwrap_or(u32::MAX));
+            }
             if let Some(thumb) = &item.thumbnail {
                 req = req.thumbnail(InputFile::file(thumb.clone()));
             }
@@ -341,7 +362,12 @@ async fn send_single(
     Ok(msg)
 }
 
-fn input_media(item: &Outgoing, caption: Option<&str>, spoiler: bool) -> InputMedia {
+fn input_media(
+    post: Post<'_>,
+    item: &Outgoing,
+    caption: Option<&str>,
+    spoiler: bool,
+) -> InputMedia {
     let file = item.file.clone();
     let caption = caption.map(str::to_string);
     match item.kind {
@@ -371,6 +397,21 @@ fn input_media(item: &Outgoing, caption: Option<&str>, spoiler: bool) -> InputMe
         MediaKind::Audio => {
             let mut m = InputMediaAudio::new(file);
             m.caption = caption;
+            if let Some(author) = post
+                .extracted
+                .author
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                m = m.performer(author.to_string());
+            }
+            if let Some(d) = item.probe.as_ref().and_then(|p| p.duration) {
+                m = m.duration(u16::try_from(d.as_secs()).unwrap_or(u16::MAX));
+            }
+            if let Some(thumb) = &item.thumbnail {
+                m = m.thumbnail(InputFile::file(thumb.clone()));
+            }
             InputMedia::Audio(m)
         }
         MediaKind::Document => {

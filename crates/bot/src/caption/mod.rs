@@ -118,6 +118,15 @@ fn push_line(spans: Vec<Span>, caption: &mut String, leftover: &mut String, budg
                     return;
                 }
             }
+            Span::Bold(s) => {
+                if !push_visible(caption, leftover, budget, &s, |cut| {
+                    format!("<b>{}</b>", html::escape(cut))
+                }) {
+                    *budget = 0;
+                    dump_spans(leftover, spans);
+                    return;
+                }
+            }
             Span::Link { href, text } => {
                 if !push_visible(caption, leftover, budget, &text, |cut| {
                     html::link(&href, cut)

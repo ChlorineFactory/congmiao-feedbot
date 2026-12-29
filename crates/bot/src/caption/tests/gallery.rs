@@ -40,6 +40,8 @@ fn sample(
         tags: tags.iter().map(|s| (*s).to_string()).collect(),
         nsfw,
         ai,
+        is_live: false,
+        origin_label: None,
         engagement: None,
         items,
     }

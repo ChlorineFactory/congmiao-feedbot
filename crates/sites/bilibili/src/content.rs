@@ -38,6 +38,8 @@ pub(super) fn live_from_room(
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: true,
+        origin_label: Some("直播间"),
         engagement: Engagement::packed(json_u64(room, "/online"), None, None, None),
         items: vec![MediaItem {
             id: format!("live_{id}"),
@@ -86,6 +88,8 @@ pub(super) fn audio_from_api(
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: false,
+        origin_label: Some("原曲"),
         engagement: Engagement::packed(
             json_u64(song, "/statistic/play"),
             None,
@@ -141,6 +145,8 @@ pub(super) fn article_from_api(
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: false,
+        origin_label: Some("原文"),
         engagement: Engagement::packed(
             json_u64(data, "/stats/view"),
             json_u64(data, "/stats/like"),

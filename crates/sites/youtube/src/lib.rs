@@ -270,6 +270,14 @@ fn extracted_from_probe(
         tags: Vec::new(),
         nsfw,
         ai: false,
+        is_live,
+        origin_label: if is_live {
+            Some("直播间")
+        } else if music {
+            Some("原曲")
+        } else {
+            None
+        },
         engagement,
         items: vec![item],
     })

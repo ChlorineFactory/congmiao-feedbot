@@ -102,6 +102,8 @@ pub(crate) fn video_from_view_play(
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: false,
+        origin_label: None,
         engagement: Engagement::packed(
             json_u64(data, "/stat/view"),
             json_u64(data, "/stat/like"),

@@ -206,6 +206,8 @@ impl Extractor for PixivExtractor {
             tags,
             nsfw: body.nsfw(),
             ai: body.ai(),
+            is_live: false,
+            origin_label: None,
             engagement: None,
             items,
         })

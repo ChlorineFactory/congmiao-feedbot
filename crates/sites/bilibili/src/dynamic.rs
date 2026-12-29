@@ -74,6 +74,7 @@ pub(super) fn dynamic_from_item(
     let author_mid = json_u64(item, "/modules/module_author/mid")
         .or_else(|| json_u64(item, "/modules/module_author/author/mid"))
         .or_else(|| json_u64(item, "/basic/uid"));
+    let is_live_rcmd = !is_forward && json_str(item, "/type") == Some("DYNAMIC_TYPE_LIVE_RCMD");
     Ok(Extracted {
         extractor_id: "bilibili".into(),
         canonical_url,
@@ -88,6 +89,12 @@ pub(super) fn dynamic_from_item(
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: is_live_rcmd,
+        origin_label: Some(if is_live_rcmd {
+            "直播间"
+        } else {
+            "原动态"
+        }),
         engagement: Engagement::packed(
             json_u64(item, "/modules/module_stat/view/count"),
             json_u64(item, "/modules/module_stat/like/count"),

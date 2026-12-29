@@ -38,6 +38,8 @@ fn sample(
         tags: Vec::new(),
         nsfw,
         ai: false,
+        is_live: false,
+        origin_label: None,
         engagement,
         items,
     }
@@ -57,7 +59,7 @@ fn caption_is_stats_plus_expandable_without_title_or_author_links() {
         }),
         true,
     ));
-    assert!(rendered.caption.starts_with("#NSFW\n"));
+    assert!(rendered.caption.starts_with("#NSFW <b>bob</b>\n"));
     assert!(
         rendered
             .caption
@@ -79,19 +81,26 @@ fn text_only_post_keeps_the_body_visible_and_splits_at_the_message_limit() {
     let body = format!("<&>\n{}", "😀".repeat(TEXT_LIMIT / 2 + 1));
     let extracted = sample(Some(&body), false, 0, None, true);
     let rendered = build_text_message(Present::Post { origin: "原帖" }, &extracted);
-    let (first, rest) = take_utf16(&body, TEXT_LIMIT);
+    // "bob\n" occupies 4 visible UTF-16 units before the body.
+    let (first, rest) = take_utf16(&body, TEXT_LIMIT - 4);
 
-    assert_eq!(rendered.caption, html::escape(first));
+    assert_eq!(
+        rendered.caption,
+        format!("<b>bob</b>\n{}", html::escape(first))
+    );
     assert_eq!(rendered.extras, [html::escape(rest)]);
 }
 
 #[test]
 fn only_later_album_pages_show_the_index_over_total() {
-    let extracted = sample(Some("hi"), false, 4, None, false);
+    let extracted = sample(Some("hi"), false, 4, None, true);
     let first = build_caption_page(&extracted, CaptionPage { index: 0, total: 4 });
+    assert!(first.caption.contains(
+        "<a href=\"https://x.com/bob\">bob</a> · <a href=\"https://x.com/i/status/1\">原帖</a>"
+    ));
     assert!(!first.caption.contains("1/4"));
     assert!(!first.caption.contains("2/4"));
-    for (index, marker) in [(1, "2/4"), (2, "3/4")] {
+    for (index, marker) in [(1, " 2/4"), (2, " 3/4")] {
         let rendered = build_caption_page(&extracted, CaptionPage { index, total: 4 });
         assert!(rendered.caption.contains(marker));
         assert!(!rendered.caption.contains("1/4"));

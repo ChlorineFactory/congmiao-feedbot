@@ -287,3 +287,248 @@ async fn webp_portrait_cover_is_transcoded_and_scaled_down_when_over_budget() {
         ]
     ));
 }
+
+struct StubYtdlp;
+
+#[async_trait::async_trait]
+impl feedbot_core::Ytdlp for StubYtdlp {
+    async fn probe_json(
+        &self,
+        _url: &url::Url,
+        _cookies: Option<&str>,
+    ) -> Result<serde_json::Value, MediaError> {
+        unreachable!()
+    }
+    async fn probe_playlist(
+        &self,
+        _url: &url::Url,
+        _cookies: Option<&str>,
+        _limit: u32,
+    ) -> Result<serde_json::Value, MediaError> {
+        unreachable!()
+    }
+    async fn download(
+        &self,
+        _url: &url::Url,
+        _dest: &Path,
+        _spec: &YtdlpSpec,
+    ) -> Result<(), MediaError> {
+        unreachable!()
+    }
+}
+
+struct FakeAudioDocProcessor {
+    video_codec: Option<&'static str>,
+    transcoded: Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl MediaProcessor for FakeAudioDocProcessor {
+    async fn probe(&self, path: &Path) -> Result<MediaInfo, MediaError> {
+        let is_tc = path.to_string_lossy().ends_with("_tc.m4a");
+        Ok(MediaInfo {
+            duration: Some(std::time::Duration::from_secs(185)),
+            width: None,
+            height: None,
+            video_codec: if is_tc {
+                None
+            } else {
+                self.video_codec.map(str::to_string)
+            },
+            audio_codec: Some("aac".into()),
+            size_bytes: 16,
+        })
+    }
+
+    async fn probe_photo(&self, _path: &Path) -> Result<Option<PhotoInfo>, MediaError> {
+        panic!("probe_photo must not run when force_document is true");
+    }
+
+    async fn encode_photo(
+        &self,
+        _input: &Path,
+        _output: &Path,
+        _long_edge: u32,
+        _short_edge: u32,
+        _encoding: PhotoEncoding,
+    ) -> Result<(), MediaError> {
+        panic!("encode_photo must not run when force_document is true");
+    }
+
+    async fn remux(&self, _inputs: &[PathBuf], _output: &Path) -> Result<(), MediaError> {
+        unreachable!()
+    }
+
+    async fn thumbnail(&self, _input: &Path, _output: &Path) -> Result<(), MediaError> {
+        unreachable!()
+    }
+
+    async fn transcode(
+        &self,
+        _input: &Path,
+        _output: &Path,
+        _spec: &TranscodeSpec,
+    ) -> Result<(), MediaError> {
+        unreachable!()
+    }
+
+    async fn transcode_audio(
+        &self,
+        _input: &Path,
+        output: &Path,
+        _max_bytes: u64,
+    ) -> Result<(), MediaError> {
+        *self.transcoded.lock().unwrap() += 1;
+        tokio::fs::write(output, b"m4a-audio").await.unwrap();
+        Ok(())
+    }
+
+    async fn ugoira_to_mp4(
+        &self,
+        _zip: &Path,
+        _frames: &[UgoiraFrame],
+        _work_dir: &Path,
+        _output: &Path,
+    ) -> Result<(), MediaError> {
+        unreachable!()
+    }
+}
+
+async fn serve_bytes(body: &'static [u8]) -> url::Url {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = url::Url::parse(&format!("http://{}/file", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let mut socket = reader.into_inner();
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(body).await.unwrap();
+    });
+    url
+}
+
+fn test_tools(processor: std::sync::Arc<dyn MediaProcessor>) -> MediaTools {
+    let client = teloxide::net::default_reqwest_settings()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    MediaTools {
+        downloader: feedbot_media::Downloader::new(client, 1024 * 1024),
+        processor,
+        ytdlp: std::sync::Arc::new(StubYtdlp),
+        limit: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        max_upload_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1024 * 1024)),
+        max_photo_bytes: 1024 * 1024,
+    }
+}
+
+#[tokio::test]
+async fn force_document_skips_photo_reencoding_and_delivers_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_bytes(b"lossless-png-bytes").await;
+    let processor = std::sync::Arc::new(FakeAudioDocProcessor {
+        video_codec: None,
+        transcoded: Mutex::new(0),
+    });
+    let tools = test_tools(processor);
+    let item = MediaItem {
+        id: "0".into(),
+        kind: MediaKind::Photo,
+        source: MediaSource::Direct {
+            url,
+            headers: HeaderMap::new(),
+        },
+        filename: Some("illust.png".into()),
+        cover: None,
+    };
+
+    let Ok(PrepareOutcome::Ready(prepared)) = prepare_one(0, item, &tools, dir.path(), true).await
+    else {
+        panic!("expected ready document");
+    };
+    assert_eq!(prepared.kind, MediaKind::Document);
+    assert_eq!(prepared.filename.as_deref(), Some("illust.png"));
+    assert_eq!(
+        tokio::fs::read(&prepared.path).await.unwrap(),
+        b"lossless-png-bytes"
+    );
+}
+
+#[tokio::test]
+async fn audio_probes_duration_and_strips_motion_video_but_keeps_embedded_cover() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Pure audio with embedded mjpeg cover art is probed once and not transcoded.
+    let url = serve_bytes(b"mp3-with-cover").await;
+    let mp3_proc = std::sync::Arc::new(FakeAudioDocProcessor {
+        video_codec: Some("mjpeg"),
+        transcoded: Mutex::new(0),
+    });
+    let mp3_item = MediaItem {
+        id: "0".into(),
+        kind: MediaKind::Audio,
+        source: MediaSource::Direct {
+            url,
+            headers: HeaderMap::new(),
+        },
+        filename: Some("song.mp3".into()),
+        cover: None,
+    };
+    let Ok(PrepareOutcome::Ready(ready_mp3)) = prepare_one(
+        0,
+        mp3_item,
+        &test_tools(mp3_proc.clone()),
+        dir.path(),
+        false,
+    )
+    .await
+    else {
+        panic!("expected ready audio");
+    };
+    assert_eq!(ready_mp3.kind, MediaKind::Audio);
+    assert_eq!(
+        ready_mp3.probe.and_then(|p| p.duration),
+        Some(std::time::Duration::from_secs(185))
+    );
+    assert_eq!(*mp3_proc.transcoded.lock().unwrap(), 0);
+
+    // Muxed video container marked Audio (e.g. durl fallback for +a) strips video to .m4a.
+    let muxed_url = serve_bytes(b"flv-video-and-audio").await;
+    let muxed_proc = std::sync::Arc::new(FakeAudioDocProcessor {
+        video_codec: Some("h264"),
+        transcoded: Mutex::new(0),
+    });
+    let muxed_item = MediaItem {
+        id: "0".into(),
+        kind: MediaKind::Audio,
+        source: MediaSource::Direct {
+            url: muxed_url,
+            headers: HeaderMap::new(),
+        },
+        filename: Some("clip.flv".into()),
+        cover: None,
+    };
+    let Ok(PrepareOutcome::Ready(ready_m4a)) = prepare_one(
+        1,
+        muxed_item,
+        &test_tools(muxed_proc.clone()),
+        dir.path(),
+        false,
+    )
+    .await
+    else {
+        panic!("expected ready transcoded audio");
+    };
+    assert_eq!(ready_m4a.kind, MediaKind::Audio);
+    assert_eq!(ready_m4a.filename.as_deref(), Some("clip.m4a"));
+    assert_eq!(*muxed_proc.transcoded.lock().unwrap(), 1);
+}

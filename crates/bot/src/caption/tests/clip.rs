@@ -1,7 +1,7 @@
 //! Clip layout (YouTube, Bilibili, NetEase).
 
-use super::{build_caption, media_keyboard};
-use feedbot_core::{Engagement, Extracted, MediaItem, MediaKind, MediaSource};
+use super::{build_caption, build_caption_page, media_keyboard};
+use feedbot_core::{CaptionPage, Engagement, Extracted, MediaItem, MediaKind, MediaSource};
 use http::HeaderMap;
 use url::Url;
 
@@ -24,6 +24,8 @@ fn sample(
         tags: Vec::new(),
         nsfw: false,
         ai: false,
+        is_live: false,
+        origin_label: None,
         engagement,
         items: vec![MediaItem {
             id: "v".into(),
@@ -54,8 +56,12 @@ fn caption_is_title_stats_expandable_without_links() {
     );
     extracted.nsfw = true;
     let rendered = build_caption(&extracted);
-    assert!(rendered.caption.starts_with("#NSFW Hello &lt;T&gt;"));
-    assert!(rendered.caption.contains("浏览 1.2万 · 点赞 320 · 评论 4"));
+    assert!(rendered.caption.starts_with("#NSFW <b>Hello &lt;T&gt;</b>"));
+    assert!(
+        rendered
+            .caption
+            .contains("bob · 浏览 1.2万 · 点赞 320 · 评论 4")
+    );
     assert!(
         rendered
             .caption
@@ -63,6 +69,57 @@ fn caption_is_title_stats_expandable_without_links() {
     );
     assert!(!rendered.caption.contains("<a href="));
     assert!(!rendered.caption.contains(" / bob"));
+}
+
+#[test]
+fn clip_album_embeds_clickable_author_and_origin_and_live_overrides_button() {
+    let mut dynamic_album = sample(
+        "bilibili",
+        None,
+        Some("九宫格"),
+        Some(Engagement {
+            views: None,
+            likes: Some(88),
+            shares: None,
+            comments: None,
+        }),
+        true,
+    );
+    dynamic_album.origin_label = Some("原动态");
+    let first = build_caption_page(&dynamic_album, CaptionPage { index: 0, total: 4 });
+    assert!(
+        first
+            .caption
+            .contains("<a href=\"https://example.com/@bob\">bob</a> · <a href=\"https://example.com/post/1\">原动态</a> · 点赞 88"),
+        "{}",
+        first.caption
+    );
+    let second = build_caption_page(&dynamic_album, CaptionPage { index: 2, total: 4 });
+    assert!(
+        second.caption.contains("原动态</a> 3/4"),
+        "{}",
+        second.caption
+    );
+
+    let mut live = sample(
+        "bilibili",
+        Some("歌回"),
+        None,
+        Some(Engagement {
+            views: Some(500),
+            likes: None,
+            shares: None,
+            comments: None,
+        }),
+        true,
+    );
+    live.is_live = true;
+    live.origin_label = Some("直播间");
+    let live_cap = build_caption(&live);
+    assert!(live_cap.caption.contains("<b>歌回</b>"));
+    assert!(live_cap.caption.contains("bob · 直播中 · 在线 500"));
+    let kb = media_keyboard(&live).unwrap();
+    assert_eq!(kb.inline_keyboard[0][1].text, "直播间");
 }
 
 #[test]

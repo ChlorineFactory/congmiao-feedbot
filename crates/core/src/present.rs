@@ -23,6 +23,8 @@ impl CaptionPage {
 pub enum Span {
     /// Visible text that may be truncated to fit the caption budget.
     Plain(String),
+    /// Bold visible text that may be truncated to fit the caption budget.
+    Bold(String),
     /// Visible text that is kept only if the whole string fits.
     Atom(String),
     Link {
@@ -34,6 +36,10 @@ pub enum Span {
 impl Span {
     pub fn plain(s: impl Into<String>) -> Self {
         Self::Plain(s.into())
+    }
+
+    pub fn bold(s: impl Into<String>) -> Self {
+        Self::Bold(s.into())
     }
 
     pub fn atom(s: impl Into<String>) -> Self {
@@ -49,7 +55,7 @@ impl Span {
 
     pub fn visible(&self) -> &str {
         match self {
-            Self::Plain(s) | Self::Atom(s) => s,
+            Self::Plain(s) | Self::Bold(s) | Self::Atom(s) => s,
             Self::Link { text, .. } => text,
         }
     }
@@ -109,8 +115,8 @@ pub fn blocks(style: Present, extracted: &Extracted, page: CaptionPage) -> Vec<B
     match style {
         Present::Default => default_blocks(extracted),
         Present::Gallery => gallery_blocks(extracted, page),
-        Present::Post { .. } => post_blocks(extracted, page),
-        Present::Clip { .. } => clip_blocks(extracted),
+        Present::Post { origin } => post_blocks(extracted, origin, page),
+        Present::Clip { origin } => clip_blocks(extracted, origin, page),
         Present::Custom(caption) => caption.blocks(extracted, page),
     }
 }
@@ -189,12 +195,16 @@ fn gallery_blocks(extracted: &Extracted, page: CaptionPage) -> Vec<Block> {
     out
 }
 
-fn post_blocks(extracted: &Extracted, page: CaptionPage) -> Vec<Block> {
+fn origin_of(extracted: &Extracted, fallback: &'static str) -> &'static str {
+    extracted.origin_label.unwrap_or(fallback)
+}
+
+fn post_blocks(extracted: &Extracted, origin: &'static str, page: CaptionPage) -> Vec<Block> {
     let mut out = Vec::new();
-    if let Some(line) = post_header(extracted, page) {
+    if let Some(line) = post_header(extracted, origin_of(extracted, origin), page) {
         out.push(Block::Line(line));
     }
-    if let Some(stats_text) = stats_line(extracted.engagement.as_ref()) {
+    if let Some(stats_text) = stats_line_for(extracted.engagement.as_ref(), extracted.is_live) {
         out.push(Block::Line(vec![Span::plain(stats_text)]));
     }
     if let Some(desc) = trimmed(&extracted.description) {
@@ -203,13 +213,19 @@ fn post_blocks(extracted: &Extracted, page: CaptionPage) -> Vec<Block> {
     out
 }
 
-fn clip_blocks(extracted: &Extracted) -> Vec<Block> {
+fn clip_blocks(extracted: &Extracted, origin: &'static str, page: CaptionPage) -> Vec<Block> {
     let mut out = Vec::new();
-    if let Some(line) = clip_header(extracted) {
+    let label = origin_of(extracted, origin);
+    let has_title = extracted
+        .title
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if let Some(line) = clip_header(extracted, page) {
         out.push(Block::Line(line));
     }
-    if let Some(stats_text) = stats_line(extracted.engagement.as_ref()) {
-        out.push(Block::Line(vec![Span::plain(stats_text)]));
+    if let Some(meta) = clip_meta(extracted, label, has_title, page) {
+        out.push(Block::Line(meta));
     }
     if let Some(desc) = trimmed(&extracted.description) {
         out.push(Block::ExpandableClip(desc.to_string()));
@@ -217,25 +233,53 @@ fn clip_blocks(extracted: &Extracted) -> Vec<Block> {
     out
 }
 
-fn post_header(extracted: &Extracted, page: CaptionPage) -> Option<Vec<Span>> {
+fn post_header(
+    extracted: &Extracted,
+    origin: &'static str,
+    page: CaptionPage,
+) -> Option<Vec<Span>> {
     let mut spans = Vec::new();
+    let album_mode = page.total > 1;
+    let author = extracted
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     if extracted.nsfw {
         spans.push(Span::plain("#NSFW"));
     }
-    if page.total > 1 && page.index > 0 {
+
+    if album_mode {
         if !spans.is_empty() {
             spans.push(Span::atom(" "));
         }
-        spans.push(Span::atom(format!("{}/{}", page.index + 1, page.total)));
+        if let Some(author) = author {
+            match extracted.author_url.as_ref() {
+                Some(url) => spans.push(Span::link(url.as_str(), author)),
+                None => spans.push(Span::bold(author)),
+            }
+            spans.push(Span::atom(" · "));
+        }
+        spans.push(Span::link(extracted.canonical_url.as_str(), origin));
+        if page.index > 0 {
+            spans.push(Span::atom(format!(" {}/{}", page.index + 1, page.total)));
+        }
+    } else if let Some(author) = author {
+        if !spans.is_empty() {
+            spans.push(Span::atom(" "));
+        }
+        spans.push(Span::bold(author));
     }
+
     if spans.is_empty() { None } else { Some(spans) }
 }
 
-fn clip_header(extracted: &Extracted) -> Option<Vec<Span>> {
+fn clip_header(extracted: &Extracted, page: CaptionPage) -> Option<Vec<Span>> {
     let mut spans = Vec::new();
+    let album_mode = page.total > 1;
     if extracted.nsfw {
         spans.push(Span::plain("#NSFW"));
-        spans.push(Span::atom(" "));
     }
     if let Some(title) = extracted
         .title
@@ -243,12 +287,61 @@ fn clip_header(extracted: &Extracted) -> Option<Vec<Span>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        spans.push(Span::plain(title.to_string()));
+        if !spans.is_empty() {
+            spans.push(Span::atom(" "));
+        }
+        if album_mode {
+            spans.push(Span::link(extracted.canonical_url.as_str(), title));
+            if page.index > 0 {
+                spans.push(Span::atom(format!(" {}/{}", page.index + 1, page.total)));
+            }
+        } else {
+            spans.push(Span::bold(title));
+        }
+    }
+    if spans.is_empty() { None } else { Some(spans) }
+}
+
+fn clip_meta(
+    extracted: &Extracted,
+    origin: &'static str,
+    has_title: bool,
+    page: CaptionPage,
+) -> Option<Vec<Span>> {
+    let mut spans = Vec::new();
+    let album_mode = page.total > 1;
+    if let Some(author) = extracted
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if album_mode && let Some(url) = extracted.author_url.as_ref() {
+            spans.push(Span::link(url.as_str(), author));
+        } else {
+            spans.push(Span::plain(author));
+        }
+    }
+    if album_mode && !has_title {
+        if !spans.is_empty() {
+            spans.push(Span::atom(" · "));
+        }
+        spans.push(Span::link(extracted.canonical_url.as_str(), origin));
+        if page.index > 0 {
+            spans.push(Span::atom(format!(" {}/{}", page.index + 1, page.total)));
+        }
+    }
+    if let Some(stats_text) = stats_line_for(extracted.engagement.as_ref(), extracted.is_live) {
+        if !spans.is_empty() {
+            spans.push(Span::atom(" · "));
+        }
+        spans.push(Span::plain(stats_text));
     }
     if spans.is_empty() { None } else { Some(spans) }
 }
 
 fn link_actions(extracted: &Extracted, origin: &'static str) -> Vec<MediaAction> {
+    let label = origin_of(extracted, origin);
     let mut row = Vec::new();
     if let Some(url) = extracted.author_url.as_ref() {
         row.push(MediaAction::Url {
@@ -257,7 +350,7 @@ fn link_actions(extracted: &Extracted, origin: &'static str) -> Vec<MediaAction>
         });
     }
     row.push(MediaAction::Url {
-        label: origin,
+        label,
         href: extracted.canonical_url.clone(),
     });
     row
@@ -278,8 +371,30 @@ fn trimmed(text: &Option<String>) -> Option<&str> {
 }
 
 pub fn stats_line(engagement: Option<&Engagement>) -> Option<String> {
-    let e = engagement?;
+    stats_line_for(engagement, false)
+}
+
+pub fn stats_line_for(engagement: Option<&Engagement>, is_live: bool) -> Option<String> {
     let mut parts = Vec::new();
+    if is_live {
+        match engagement.and_then(|e| e.views) {
+            Some(n) => parts.push(format!("直播中 · 在线 {}", format_count(n))),
+            None => parts.push("直播中".into()),
+        }
+        if let Some(e) = engagement {
+            if let Some(n) = e.likes {
+                parts.push(format!("点赞 {}", format_count(n)));
+            }
+            if let Some(n) = e.shares {
+                parts.push(format!("分享 {}", format_count(n)));
+            }
+            if let Some(n) = e.comments {
+                parts.push(format!("评论 {}", format_count(n)));
+            }
+        }
+        return Some(parts.join(" · "));
+    }
+    let e = engagement?;
     if let Some(n) = e.views {
         parts.push(format!("浏览 {}", format_count(n)));
     }
@@ -345,6 +460,8 @@ mod tests {
             tags: vec!["cat".into()],
             nsfw: true,
             ai: true,
+            is_live: false,
+            origin_label: None,
             engagement: Some(Engagement {
                 views: Some(12_345),
                 likes: Some(320),
@@ -383,7 +500,7 @@ mod tests {
             .map(Block::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("#NSFW"));
+        assert!(text.contains("#NSFW bob"));
         assert!(text.contains("浏览 1.2万 · 点赞 320 · 分享 18 · 评论 41"));
         assert!(!text.contains(" / bob"));
         assert!(matches!(blocks.last(), Some(Block::Expandable(_))));
@@ -394,6 +511,38 @@ mod tests {
             MediaAction::Url {
                 label: "原帖", ..
             }
+        ));
+    }
+
+    #[test]
+    fn post_and_clip_albums_embed_author_and_origin_links_and_live_overrides_label() {
+        let mut ex = extracted();
+        let album = blocks(
+            Present::Post { origin: "原帖" },
+            &ex,
+            CaptionPage { index: 1, total: 4 },
+        );
+        assert_eq!(album[0].plain_text(), "#NSFW bob · 原帖 2/4");
+
+        ex.is_live = true;
+        ex.origin_label = Some("直播间");
+        let live_blocks = blocks(
+            Present::Clip { origin: "原片" },
+            &ex,
+            CaptionPage::single(1),
+        );
+        assert!(
+            live_blocks[1]
+                .plain_text()
+                .contains("bob · 直播中 · 在线 1.2万")
+        );
+        let live_actions = actions(Present::Clip { origin: "原片" }, &ex);
+        assert!(matches!(
+            live_actions.last(),
+            Some(MediaAction::Url {
+                label: "直播间",
+                ..
+            })
         ));
     }
 

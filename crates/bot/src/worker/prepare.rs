@@ -28,6 +28,7 @@ pub(super) async fn prepare_all(
     app: &App,
     items: Vec<MediaItem>,
     dir: &Path,
+    force_document: bool,
 ) -> anyhow::Result<(Vec<PreparedMedia>, Vec<String>)> {
     let total = items.len();
     let mut set = JoinSet::new();
@@ -37,7 +38,7 @@ pub(super) async fn prepare_all(
         set.spawn(
             async move {
                 let _permit = tools.limit.clone().acquire_owned().await?;
-                let outcome = prepare_one(idx, item, &tools, &dir).await;
+                let outcome = prepare_one(idx, item, &tools, &dir, force_document).await;
                 anyhow::Ok((idx, outcome))
             }
             .in_current_span(),
@@ -98,6 +99,7 @@ async fn prepare_one(
     item: MediaItem,
     tools: &MediaTools,
     dir: &Path,
+    force_document: bool,
 ) -> Result<PrepareOutcome, MediaError> {
     let MediaTools {
         downloader,
@@ -247,36 +249,41 @@ async fn prepare_one(
     let mut size = file_size(&path).await?;
     let mut cacheable = true;
     if kind == MediaKind::Photo {
-        let work_dir = dir.join(format!("photo-{idx}"));
-        let max_bytes = telegram_photo_max_bytes(tools);
-        match prepare_photo(&path, size, &work_dir, media.as_ref(), max_bytes).await {
-            Ok(Some((photo_path, photo_size))) => {
-                if photo_path != path {
-                    debug!(
-                        item_index,
-                        original_bytes = size,
-                        output_bytes = photo_size,
-                        "re-encoded photo"
-                    );
-                    filename = photo_path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned());
-                    path = photo_path;
+        if force_document {
+            debug!(item_index, "delivering original photo as document (+doc)");
+            kind = MediaKind::Document;
+        } else {
+            let work_dir = dir.join(format!("photo-{idx}"));
+            let max_bytes = telegram_photo_max_bytes(tools);
+            match prepare_photo(&path, size, &work_dir, media.as_ref(), max_bytes).await {
+                Ok(Some((photo_path, photo_size))) => {
+                    if photo_path != path {
+                        debug!(
+                            item_index,
+                            original_bytes = size,
+                            output_bytes = photo_size,
+                            "re-encoded photo"
+                        );
+                        filename = photo_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned());
+                        path = photo_path;
+                    }
+                    size = photo_size;
                 }
-                size = photo_size;
-            }
-            Ok(None) => {
-                debug!(item_index, "photo requires document delivery");
-                kind = MediaKind::Document;
-            }
-            Err(error) => {
-                warn!(
-                    item_index,
-                    cause = media_failure_kind(&error),
-                    "photo preparation failed; keeping original"
-                );
-                kind = MediaKind::Document;
-                cacheable = false;
+                Ok(None) => {
+                    debug!(item_index, "photo requires document delivery");
+                    kind = MediaKind::Document;
+                }
+                Err(error) => {
+                    warn!(
+                        item_index,
+                        cause = media_failure_kind(&error),
+                        "photo preparation failed; keeping original"
+                    );
+                    kind = MediaKind::Document;
+                    cacheable = false;
+                }
             }
         }
     }
@@ -310,12 +317,23 @@ async fn prepare_one(
         size = file_size(&path).await.unwrap_or(size);
     }
 
-    if kind == MediaKind::Audio && size > max_upload_bytes {
+    let mut audio_probe = if kind == MediaKind::Audio {
+        media.probe(&path).await.ok()
+    } else {
+        None
+    };
+    let audio_has_motion_video = audio_probe
+        .as_ref()
+        .and_then(|info| info.video_codec.as_deref())
+        .is_some_and(|codec| !matches!(codec, "mjpeg" | "png" | "webp" | "bmp"));
+
+    if kind == MediaKind::Audio && (size > max_upload_bytes || audio_has_motion_video) {
         debug!(
             item_index,
             bytes = size,
             limit_bytes = max_upload_bytes,
-            "transcoding audio to fit upload limit"
+            strip_video = audio_has_motion_video,
+            "transcoding audio to fit upload limit or strip video track"
         );
         let tc = dir.join(format!("{idx}_tc.m4a"));
         let target_bytes = max_upload_bytes.saturating_sub(512 * 1024).max(1);
@@ -333,6 +351,7 @@ async fn prepare_one(
         path = tc;
         filename = Some(replace_extension(filename.as_deref(), "m4a", "audio.m4a"));
         size = file_size(&path).await.unwrap_or(size);
+        audio_probe = media.probe(&path).await.ok();
     }
 
     if size > max_upload_bytes {
@@ -348,10 +367,10 @@ async fn prepare_one(
         )));
     }
 
-    let probe = if matches!(kind, MediaKind::Video | MediaKind::Animation) {
-        media.probe(&path).await.ok()
-    } else {
-        None
+    let probe = match kind {
+        MediaKind::Audio => audio_probe,
+        MediaKind::Video | MediaKind::Animation => media.probe(&path).await.ok(),
+        MediaKind::Photo | MediaKind::Document => None,
     };
     if thumbnail.is_none() && kind == MediaKind::Video {
         let thumb = dir.join(format!("{idx}_thumb.jpg"));
