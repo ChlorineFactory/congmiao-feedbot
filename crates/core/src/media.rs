@@ -32,9 +32,15 @@ pub struct PhotoInfo {
     pub may_have_alpha: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhotoEncoding {
-    Jpeg { quality: u8 },
+    Jpeg {
+        quality: u8,
+    },
+    /// Baseline 4:2:0 (`yuvj420p`) JPEG required by Telegram's `thumbnail` attachment decoder.
+    ThumbnailJpeg {
+        quality: u8,
+    },
     Png,
 }
 

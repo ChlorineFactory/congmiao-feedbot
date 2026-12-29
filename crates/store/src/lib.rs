@@ -146,6 +146,7 @@ impl SqliteStore {
             file_unique_id: col(row, "file_unique_id")?,
             kind: Self::parse_kind(&col::<String>(row, "kind")?)?,
             size: col(row, "size")?,
+            cover_file_id: col(row, "cover_file_id")?,
         })
     }
 
@@ -318,7 +319,7 @@ impl JobRepo for SqliteStore {
 impl MediaCacheRepo for SqliteStore {
     async fn get_cache_all(&self, source_key: &str) -> Result<Vec<MediaCacheEntry>, StoreError> {
         let rows = sqlx::query(
-            "SELECT source_key, idx, file_id, file_unique_id, kind, size
+            "SELECT source_key, idx, file_id, file_unique_id, kind, size, cover_file_id
              FROM media_cache WHERE source_key = ? ORDER BY idx",
         )
         .bind(source_key)
@@ -344,13 +345,14 @@ impl MediaCacheRepo for SqliteStore {
         let now = Self::now();
         for entry in entries {
             sqlx::query(
-                "INSERT INTO media_cache (source_key, idx, file_id, file_unique_id, kind, size, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                "INSERT INTO media_cache (source_key, idx, file_id, file_unique_id, kind, size, cover_file_id, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(source_key, idx) DO UPDATE SET
                     file_id = excluded.file_id,
                     file_unique_id = excluded.file_unique_id,
                     kind = excluded.kind,
                     size = excluded.size,
+                    cover_file_id = excluded.cover_file_id,
                     created_at = excluded.created_at",
             )
             .bind(&entry.source_key)
@@ -359,6 +361,7 @@ impl MediaCacheRepo for SqliteStore {
             .bind(&entry.file_unique_id)
             .bind(Self::kind_str(entry.kind))
             .bind(entry.size)
+            .bind(&entry.cover_file_id)
             .bind(&now)
             .execute(&mut *tx)
             .await
@@ -1028,11 +1031,15 @@ mod tests {
             file_unique_id: format!("u_{file_id}"),
             kind: MediaKind::Photo,
             size: 100,
+            cover_file_id: (idx == 0).then(|| "cover_fid".into()),
         };
         s.put_many(&[entry(0, "a"), entry(1, "b"), entry(2, "c")])
             .await
             .unwrap();
-        assert_eq!(s.get_cache_all("k1").await.unwrap().len(), 3);
+        let initial = s.get_cache_all("k1").await.unwrap();
+        assert_eq!(initial.len(), 3);
+        assert_eq!(initial[0].cover_file_id.as_deref(), Some("cover_fid"));
+        assert_eq!(initial[1].cover_file_id, None);
 
         s.put_many(&[entry(0, "a2"), entry(1, "b2")]).await.unwrap();
         let rows = s.get_cache_all("k1").await.unwrap();

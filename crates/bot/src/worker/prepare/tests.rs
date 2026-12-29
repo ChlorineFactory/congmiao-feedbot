@@ -38,12 +38,12 @@ impl FakePhotoProcessor {
 #[async_trait::async_trait]
 impl MediaProcessor for FakePhotoProcessor {
     async fn probe_photo(&self, path: &Path) -> Result<Option<PhotoInfo>, MediaError> {
-        if path.ends_with("original") {
+        if path.ends_with("original") || path.extension().is_some_and(|ext| ext == "raw") {
             return Ok(Some(self.original));
         }
         let &(width, height, encoding) = self.attempts.lock().unwrap().last().unwrap();
         let format = match encoding {
-            PhotoEncoding::Jpeg { .. } => PhotoFormat::Jpeg,
+            PhotoEncoding::Jpeg { .. } | PhotoEncoding::ThumbnailJpeg { .. } => PhotoFormat::Jpeg,
             PhotoEncoding::Png => PhotoFormat::Png,
         };
         Ok(Some(PhotoInfo {
@@ -255,7 +255,7 @@ async fn oversized_bilibili_cover_is_resized_to_telegram_thumbnail_limits() {
     assert_eq!(out, Some(dir.path().join("thumb").join("thumb.jpg")));
     assert!(matches!(
         media.attempts.lock().unwrap().as_slice(),
-        [(320, 180, PhotoEncoding::Jpeg { quality: 85 })]
+        [(320, 180, PhotoEncoding::ThumbnailJpeg { quality: 85 })]
     ));
 }
 
@@ -280,12 +280,27 @@ async fn webp_portrait_cover_is_transcoded_and_scaled_down_when_over_budget() {
     assert!(matches!(
         media.attempts.lock().unwrap().as_slice(),
         [
-            (320, 180, PhotoEncoding::Jpeg { quality: 85 }),
-            (320, 180, PhotoEncoding::Jpeg { quality: 70 }),
-            (320, 180, PhotoEncoding::Jpeg { quality: 50 }),
-            (240, 135, PhotoEncoding::Jpeg { quality: 65 }),
+            (320, 180, PhotoEncoding::ThumbnailJpeg { quality: 85 }),
+            (320, 180, PhotoEncoding::ThumbnailJpeg { quality: 70 }),
+            (320, 180, PhotoEncoding::ThumbnailJpeg { quality: 50 }),
+            (240, 135, PhotoEncoding::ThumbnailJpeg { quality: 65 }),
         ]
     ));
+}
+
+#[tokio::test]
+async fn video_cover_keeps_full_resolution_with_proper_image_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("0_cover.raw");
+    tokio::fs::write(&raw, vec![1; 90]).await.unwrap();
+    let media = FakePhotoProcessor::new(jpeg(1920, 1080), &[]);
+    let cover = prepare_video_cover(&raw, &dir.path().join("cover-0"), &media, 100)
+        .await
+        .unwrap();
+    assert_eq!(cover, Some(dir.path().join("cover-0").join("cover.jpg")));
+    // Raw cover stays intact on disk so `prepare_thumbnail` can also read it.
+    assert!(raw.exists());
+    assert!(media.attempts.lock().unwrap().is_empty());
 }
 
 struct StubYtdlp;

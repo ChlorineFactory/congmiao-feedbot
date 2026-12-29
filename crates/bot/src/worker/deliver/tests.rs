@@ -23,6 +23,8 @@ fn outgoing(kind: MediaKind) -> Outgoing {
         kind,
         file: InputFile::file_id(FileId("test-file".into())),
         probe: None,
+        cover: None,
+        cover_is_cached: false,
         thumbnail: None,
     }
 }
@@ -113,4 +115,36 @@ fn audio_and_document_groups_keep_each_items_caption() {
     };
     assert_eq!(first.caption, caption_for_index(post, 2, 4));
     assert_eq!(second.caption, caption_for_index(post, 3, 4));
+}
+
+#[test]
+fn cached_video_preserves_cover_file_id_and_local_album_avoids_dangling_attach() {
+    let extracted = extracted();
+    let post = Post {
+        present: Present::Clip { origin: "原片" },
+        extracted: &extracted,
+    };
+    let cached_hit = MediaCacheEntry {
+        source_key: "k".into(),
+        idx: 0,
+        file_id: "vid_fid".into(),
+        file_unique_id: "vid_uid".into(),
+        kind: MediaKind::Video,
+        size: 100,
+        cover_file_id: Some("cover_fid".into()),
+    };
+    let cached_out = Outgoing::cached(&cached_hit);
+    let InputMedia::Video(cached_media) = input_media(post, &cached_out, None, false) else {
+        panic!("expected video");
+    };
+    let json = serde_json::to_value(&cached_media).unwrap();
+    assert_eq!(json["cover"], "cover_fid");
+
+    let mut local_out = outgoing(MediaKind::Video);
+    local_out.cover = Some(InputFile::file(PathBuf::from("cover.jpg")));
+    local_out.cover_is_cached = false;
+    let InputMedia::Video(local_album_media) = input_media(post, &local_out, None, false) else {
+        panic!("expected video");
+    };
+    assert!(local_album_media.cover.is_none());
 }

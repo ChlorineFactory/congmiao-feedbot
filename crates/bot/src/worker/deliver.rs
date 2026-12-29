@@ -147,6 +147,8 @@ pub(super) struct Outgoing {
     pub(super) kind: MediaKind,
     file: InputFile,
     probe: Option<MediaInfo>,
+    cover: Option<InputFile>,
+    cover_is_cached: bool,
     thumbnail: Option<PathBuf>,
 }
 
@@ -160,6 +162,8 @@ impl Outgoing {
             kind: item.kind,
             file,
             probe: item.probe.clone(),
+            cover: item.cover.as_ref().map(|p| InputFile::file(p.clone())),
+            cover_is_cached: false,
             thumbnail: item.thumbnail.clone(),
         }
     }
@@ -169,6 +173,11 @@ impl Outgoing {
             kind: hit.kind,
             file: InputFile::file_id(FileId(hit.file_id.clone())),
             probe: None,
+            cover: hit
+                .cover_file_id
+                .as_ref()
+                .map(|id| InputFile::file_id(FileId(id.clone()))),
+            cover_is_cached: true,
             thumbnail: None,
         }
     }
@@ -329,6 +338,9 @@ async fn send_single(
                     req = req.width(w).height(h);
                 }
             }
+            if let Some(cover) = &item.cover {
+                req = req.cover(cover.clone());
+            }
             if let Some(thumb) = &item.thumbnail {
                 req = req.thumbnail(InputFile::file(thumb.clone()));
             }
@@ -381,6 +393,11 @@ fn input_media(
             let mut m = InputMediaVideo::new(file).supports_streaming(true);
             m.caption = caption;
             m.has_spoiler = spoiler;
+            if item.cover_is_cached
+                && let Some(cover) = &item.cover
+            {
+                m = m.cover(cover.clone());
+            }
             if let Some(thumb) = &item.thumbnail {
                 m = m.thumbnail(InputFile::file(thumb.clone()));
             }
@@ -433,6 +450,11 @@ fn to_u16(n: u32) -> u16 {
 }
 
 pub(super) fn cache_entry(source_key: &str, idx: usize, msg: &Message) -> Option<MediaCacheEntry> {
+    let cover_file_id = msg
+        .video()
+        .and_then(|v| v.cover.as_ref())
+        .and_then(|sizes| sizes.last())
+        .map(|p| p.file.id.to_string());
     let (file, kind) = if let Some(photo) = msg.photo().and_then(|p| p.last()) {
         (&photo.file, MediaKind::Photo)
     } else if let Some(v) = msg.video() {
@@ -451,6 +473,7 @@ pub(super) fn cache_entry(source_key: &str, idx: usize, msg: &Message) -> Option
         file_unique_id: file.unique_id.to_string(),
         kind,
         size: i64::from(file.size),
+        cover_file_id,
     })
 }
 

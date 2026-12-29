@@ -650,7 +650,7 @@ fn media_cache_key(
         ""
     };
     Some(format!(
-        "{base}#v4-{auth}-{items_fp}-u{max_upload_bytes}{photo_suffix}{ytdlp_suffix}"
+        "{base}#v5-{auth}-{items_fp}-u{max_upload_bytes}{photo_suffix}{ytdlp_suffix}"
     ))
 }
 

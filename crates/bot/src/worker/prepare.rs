@@ -91,6 +91,7 @@ pub(super) struct PreparedMedia {
     pub(super) filename: Option<String>,
     pub(super) cacheable: bool,
     pub(super) probe: Option<MediaInfo>,
+    pub(super) cover: Option<PathBuf>,
     pub(super) thumbnail: Option<PathBuf>,
 }
 
@@ -110,6 +111,7 @@ async fn prepare_one(
     let max_upload_bytes = tools.max_upload_bytes();
     let item_index = idx + 1;
     let mut thumb_url = item.cover.clone();
+    let cover_headers = source_public_headers(&item.source);
     let (mut path, mut filename, mut kind) = match item.source {
         MediaSource::Direct { url, headers } => {
             debug!(item_index, kind = ?item.kind, "downloading media file");
@@ -209,39 +211,69 @@ async fn prepare_one(
         }
     };
 
+    let mut cover = None;
     let mut thumbnail = None;
     if let Some(url) = thumb_url {
         let raw_cover = dir.join(format!("{idx}_cover.raw"));
-        if downloader
-            .to_file(&url, &HeaderMap::new(), &raw_cover)
-            .await
-            .is_ok()
-        {
-            let thumb_dir = dir.join(format!("thumb-{idx}"));
-            match prepare_thumbnail(
-                &raw_cover,
-                &thumb_dir,
-                media.as_ref(),
-                TELEGRAM_THUMB_MAX_BYTES,
-            )
-            .await
-            {
-                Ok(Some(prepared_thumb)) => {
-                    thumbnail = Some(prepared_thumb);
+        match downloader.to_file(&url, &cover_headers, &raw_cover).await {
+            Ok(_) => {
+                if kind == MediaKind::Video {
+                    let cover_dir = dir.join(format!("cover-{idx}"));
+                    let max_bytes = telegram_photo_max_bytes(tools);
+                    match prepare_video_cover(&raw_cover, &cover_dir, media.as_ref(), max_bytes)
+                        .await
+                    {
+                        Ok(Some(prepared_cover)) => {
+                            cover = Some(prepared_cover);
+                        }
+                        Ok(None) => {
+                            warn!(
+                                item_index,
+                                "downloaded video cover could not be normalized to Telegram photo limits"
+                            );
+                        }
+                        Err(error) => {
+                            warn!(
+                                item_index,
+                                cause = media_failure_kind(&error),
+                                "video cover normalization failed"
+                            );
+                        }
+                    }
                 }
-                Ok(None) => {
-                    warn!(
-                        item_index,
-                        "downloaded cover could not be normalized to Telegram thumbnail limits"
-                    );
+                let thumb_dir = dir.join(format!("thumb-{idx}"));
+                match prepare_thumbnail(
+                    &raw_cover,
+                    &thumb_dir,
+                    media.as_ref(),
+                    TELEGRAM_THUMB_MAX_BYTES,
+                )
+                .await
+                {
+                    Ok(Some(prepared_thumb)) => {
+                        thumbnail = Some(prepared_thumb);
+                    }
+                    Ok(None) => {
+                        warn!(
+                            item_index,
+                            "downloaded cover could not be normalized to Telegram thumbnail limits"
+                        );
+                    }
+                    Err(error) => {
+                        warn!(
+                            item_index,
+                            cause = media_failure_kind(&error),
+                            "cover thumbnail normalization failed"
+                        );
+                    }
                 }
-                Err(error) => {
-                    warn!(
-                        item_index,
-                        cause = media_failure_kind(&error),
-                        "cover thumbnail normalization failed"
-                    );
-                }
+            }
+            Err(error) => {
+                warn!(
+                    item_index,
+                    cause = media_failure_kind(&error),
+                    "failed to download media cover"
+                );
             }
         }
     }
@@ -391,8 +423,59 @@ async fn prepare_one(
         filename,
         cacheable,
         probe,
+        cover,
         thumbnail,
     }))
+}
+
+fn source_public_headers(source: &MediaSource) -> HeaderMap {
+    let raw = match source {
+        MediaSource::Direct { headers, .. }
+        | MediaSource::Streams { headers, .. }
+        | MediaSource::UgoiraZip { headers, .. } => headers,
+        MediaSource::YtDlp { .. } => return HeaderMap::new(),
+    };
+    let mut clean = raw.clone();
+    clean.remove(http::header::COOKIE);
+    clean.remove(http::header::AUTHORIZATION);
+    clean.remove(http::header::RANGE);
+    clean
+}
+
+async fn prepare_video_cover(
+    original: &Path,
+    work_dir: &Path,
+    media: &dyn MediaProcessor,
+    max_bytes: u64,
+) -> Result<Option<PathBuf>, MediaError> {
+    let size = file_size(original).await?;
+    let Some((prepared, _)) = prepare_photo(original, size, work_dir, media, max_bytes).await?
+    else {
+        return Ok(None);
+    };
+    let has_image_ext = prepared
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("png")
+        });
+    if has_image_ext {
+        return Ok(Some(prepared));
+    }
+    let name = match media.probe_photo(&prepared).await? {
+        Some(info) if matches!(info.format, PhotoFormat::Png) => "cover.png",
+        _ => "cover.jpg",
+    };
+    tokio::fs::create_dir_all(work_dir)
+        .await
+        .map_err(|e| MediaError::Io(e.to_string()))?;
+    let output = work_dir.join(name);
+    tokio::fs::copy(&prepared, &output)
+        .await
+        .map_err(|e| MediaError::Io(e.to_string()))?;
+    Ok(Some(output))
 }
 
 async fn prepare_photo(
@@ -446,7 +529,7 @@ async fn prepare_photo(
     for (target_sum, encoding) in attempts {
         let (long_edge, short_edge) = fit_photo_edges(long, short, target_sum);
         let output = work_dir.join(match encoding {
-            PhotoEncoding::Jpeg { .. } => "photo.jpg",
+            PhotoEncoding::Jpeg { .. } | PhotoEncoding::ThumbnailJpeg { .. } => "photo.jpg",
             PhotoEncoding::Png => "photo.png",
         });
         media
@@ -501,7 +584,7 @@ async fn prepare_thumbnail(
             .await
             .map_err(|e| MediaError::Io(e.to_string()))?;
         let output = work_dir.join("thumb.jpg");
-        tokio::fs::rename(original, &output)
+        tokio::fs::copy(original, &output)
             .await
             .map_err(|e| MediaError::Io(e.to_string()))?;
         return Ok(Some(output));
@@ -527,7 +610,7 @@ async fn prepare_thumbnail(
                 &output,
                 long_edge,
                 short_edge,
-                PhotoEncoding::Jpeg { quality },
+                PhotoEncoding::ThumbnailJpeg { quality },
             )
             .await?;
         let encoded_size = file_size(&output).await?;

@@ -76,6 +76,7 @@ pub struct MediaCacheEntry {
     pub file_unique_id: String,
     pub kind: MediaKind,
     pub size: i64,
+    pub cover_file_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

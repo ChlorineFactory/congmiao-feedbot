@@ -80,7 +80,7 @@ Restart: jobs that were `uploading` are failed (they may have been partly delive
 
 - Timestamps are RFC 3339 text and are compared with `julianday()`.
 - `set_platform` replaces a layer inside a transaction.
-- Migrations: `0001` schema, `0002` multi-item media cache, `0003` `raw_args` on jobs and subscriptions plus a credential check index, `0004` converts the old cancelled-as-failed rows to the `cancelled` state, `0005` drops the legacy `options_json` columns and the `chat_settings` table, `0006` adds the login-paused state of subscriptions, `0007` caches published Telegraph pages, `0008` adds human-readable `title` to `subscriptions`.
+- Migrations: `0001` schema, `0002` multi-item media cache, `0003` `raw_args` on jobs and subscriptions plus a credential check index, `0004` converts the old cancelled-as-failed rows to the `cancelled` state, `0005` drops the legacy `options_json` columns and the `chat_settings` table, `0006` adds the login-paused state of subscriptions, `0007` caches published Telegraph pages, `0008` adds human-readable `title` to `subscriptions`, `0009` caches optional video `cover_file_id` (Bot API 8.3+) in `media_cache`.
 
 ## 7. Known gaps
 

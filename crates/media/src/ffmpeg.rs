@@ -376,6 +376,10 @@ impl MediaProcessor for FfmpegCli {
                 quantizer = (2 + (100 - u32::from(quality.min(100))) * 29 / 100).to_string();
                 args.extend(["-c:v", "mjpeg", "-pix_fmt", "yuvj444p", "-q:v", &quantizer]);
             }
+            PhotoEncoding::ThumbnailJpeg { quality } => {
+                quantizer = (2 + (100 - u32::from(quality.min(100))) * 29 / 100).to_string();
+                args.extend(["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", &quantizer]);
+            }
             PhotoEncoding::Png => {
                 args.extend(["-c:v", "png", "-pix_fmt", "rgba", "-compression_level", "9"]);
             }
