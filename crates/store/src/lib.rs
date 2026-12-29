@@ -172,6 +172,7 @@ impl SqliteStore {
             user_id: col(row, "user_id")?,
             extractor_id: col(row, "extractor_id")?,
             source_ref: col(row, "source_ref")?,
+            title: col(row, "title")?,
             raw_args: col(row, "raw_args")?,
             cursor: col(row, "cursor")?,
             interval_secs: col(row, "interval_secs")?,
@@ -412,14 +413,15 @@ impl MediaCacheRepo for SqliteStore {
 impl SubscriptionRepo for SqliteStore {
     async fn insert_subscription(&self, sub: &Subscription) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO subscriptions (id, chat_id, user_id, extractor_id, source_ref, raw_args, cursor, interval_secs, enabled, next_due_at, fail_count, needs_login)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO subscriptions (id, chat_id, user_id, extractor_id, source_ref, title, raw_args, cursor, interval_secs, enabled, next_due_at, fail_count, needs_login)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(sub.id.to_string())
         .bind(sub.chat_id)
         .bind(sub.user_id)
         .bind(&sub.extractor_id)
         .bind(&sub.source_ref)
+        .bind(&sub.title)
         .bind(&sub.raw_args)
         .bind(&sub.cursor)
         .bind(sub.interval_secs)
@@ -450,14 +452,18 @@ impl SubscriptionRepo for SqliteStore {
         &self,
         id: Uuid,
         cursor: Option<&str>,
+        title: Option<&str>,
         next_due_at: OffsetDateTime,
         fail_count: i32,
         enabled: bool,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "UPDATE subscriptions SET cursor = ?, next_due_at = ?, fail_count = ?, enabled = ? WHERE id = ?",
+            "UPDATE subscriptions
+             SET cursor = ?, title = COALESCE(?, title), next_due_at = ?, fail_count = ?, enabled = ?
+             WHERE id = ?",
         )
         .bind(cursor)
+        .bind(title)
         .bind(Self::fmt_time(next_due_at))
         .bind(fail_count)
         .bind(i64::from(enabled))
@@ -1119,6 +1125,7 @@ mod tests {
             user_id,
             extractor_id: extractor_id.into(),
             source_ref: "https://x.com/jack".into(),
+            title: None,
             raw_args: String::new(),
             cursor: None,
             interval_secs: 3600,
@@ -1209,5 +1216,26 @@ mod tests {
         let list = s.list_for_chat(sub.chat_id).await.unwrap();
         assert!(!list[0].enabled);
         assert_eq!(list[0].raw_args, "+q:original");
+
+        // `mark_ran` populates and preserves `title` across polls without a fresh title.
+        let due = OffsetDateTime::now_utc();
+        s.mark_ran(sub.id, Some("ready"), Some("画师名"), due, 0, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.list_for_chat(sub.chat_id).await.unwrap()[0]
+                .title
+                .as_deref(),
+            Some("画师名")
+        );
+        s.mark_ran(sub.id, Some("ready"), None, due, 1, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.list_for_chat(sub.chat_id).await.unwrap()[0]
+                .title
+                .as_deref(),
+            Some("画师名")
+        );
     }
 }

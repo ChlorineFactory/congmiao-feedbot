@@ -112,7 +112,67 @@ async fn handle_callback(
                 bot.send_message(msg.chat.id, "已退出登录。").await?;
             }
         }
-        UiCallback::ToggleSub(id) => {
+        UiCallback::SetOpt { platform, key, val } => {
+            if !app.can_manage_chat(msg.chat.id, user_id, private).await {
+                bot.answer_callback_query(q.id)
+                    .text("只有群管理员可以修改本群默认参数")
+                    .show_alert(true)
+                    .await
+                    .ok();
+                return Ok(());
+            }
+            match commands::apply_set_button(
+                &app,
+                &platform,
+                &key,
+                &val,
+                user_id,
+                msg.chat.id.0,
+                private,
+            )
+            .await?
+            {
+                Ok(toast) => {
+                    let (text, kb) =
+                        commands::set_view_page(&app, &platform, user_id, msg.chat.id.0, private)
+                            .await?;
+                    let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
+                    bot.answer_callback_query(q.id).text(toast).await.ok();
+                }
+                Err(err) => {
+                    bot.answer_callback_query(q.id)
+                        .text(err)
+                        .show_alert(true)
+                        .await
+                        .ok();
+                }
+            }
+        }
+        UiCallback::SetReset(platform) => {
+            if !app.can_manage_chat(msg.chat.id, user_id, private).await {
+                bot.answer_callback_query(q.id)
+                    .text("只有群管理员可以修改本群默认参数")
+                    .show_alert(true)
+                    .await
+                    .ok();
+                return Ok(());
+            }
+            let _ =
+                commands::reset_set_layer(&app, &platform, user_id, msg.chat.id.0, private).await?;
+            let (text, kb) =
+                commands::set_view_page(&app, &platform, user_id, msg.chat.id.0, private).await?;
+            let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
+            bot.answer_callback_query(q.id)
+                .text("已恢复默认参数")
+                .await
+                .ok();
+        }
+        UiCallback::SubsPage(page) => {
+            let (text, kb) = commands::subs_page_view(&app, msg.chat.id.0, page).await?;
+            let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
+            bot.answer_callback_query(q.id).await.ok();
+        }
+        UiCallback::ToggleSub { id, page } => {
             if !app.can_manage_chat(msg.chat.id, user_id, private).await {
                 bot.answer_callback_query(q.id)
                     .text("只有群管理员可以管理本群订阅")
@@ -136,7 +196,6 @@ async fn handle_callback(
                     .ok();
                 return Ok(());
             };
-            let page_idx = commands::subs_page_index(&list, uuid).unwrap_or(0);
             let next_enabled = !sub.enabled;
             app.store
                 .set_subscription_enabled(
@@ -147,10 +206,11 @@ async fn handle_callback(
                     time::OffsetDateTime::now_utc(),
                 )
                 .await?;
-            let pages = commands::subs_pages(&app, msg.chat.id.0).await?;
-            if let Some((text, kb)) = pages.get(page_idx).or_else(|| pages.last()).cloned() {
-                let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
-            }
+            let after = app.store.list_for_chat(msg.chat.id.0).await?;
+            let target_page =
+                commands::subs_page_index(&after, &app.registry, uuid).unwrap_or(page);
+            let (text, kb) = commands::subs_page_from_list(&after, &app.registry, target_page);
+            let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
             bot.answer_callback_query(q.id)
                 .text(if next_enabled {
                     "已恢复订阅"
@@ -160,7 +220,7 @@ async fn handle_callback(
                 .await
                 .ok();
         }
-        UiCallback::Unsub(id) => {
+        UiCallback::Unsub { id, page } => {
             if !app.can_manage_chat(msg.chat.id, user_id, private).await {
                 bot.answer_callback_query(q.id)
                     .text("只有群管理员可以管理本群订阅")
@@ -176,26 +236,10 @@ async fn handle_callback(
                     .ok();
                 return Ok(());
             };
-            let before = app.store.list_for_chat(msg.chat.id.0).await?;
-            let page_idx = commands::subs_page_index(&before, uuid);
             let deleted = app.store.delete_subscription(uuid, msg.chat.id.0).await?;
             let after = app.store.list_for_chat(msg.chat.id.0).await?;
-            if after.is_empty() {
-                if let Some((text, kb)) = commands::subs_pages_from_list(&after).into_iter().next()
-                {
-                    let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
-                }
-            } else {
-                let pages = commands::subs_pages_from_list(&after);
-                if let Some((text, kb)) = page_idx.and_then(|i| pages.get(i)).cloned() {
-                    let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
-                } else if page_idx.is_some_and(|i| i >= pages.len()) {
-                    let text = ui::compose("订阅", Some("本页订阅已全部取消。"), &[]);
-                    let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, None).await;
-                } else if let Some((text, kb)) = pages.into_iter().next() {
-                    let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
-                }
-            }
+            let (text, kb) = commands::subs_page_from_list(&after, &app.registry, page);
+            let _ = ui::edit_page(&bot, msg.chat.id, msg.id, text, kb).await;
             bot.answer_callback_query(q.id)
                 .text(if deleted {
                     "已取消订阅"

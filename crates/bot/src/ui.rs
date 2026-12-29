@@ -85,10 +85,23 @@ pub enum UiCallback {
     HelpPlatform(String),
     Login(String),
     Set(String),
+    SetOpt {
+        platform: String,
+        key: String,
+        val: String,
+    },
+    SetReset(String),
     Logout(String),
     CancelLogin,
-    ToggleSub(String),
-    Unsub(String),
+    SubsPage(usize),
+    ToggleSub {
+        id: String,
+        page: usize,
+    },
+    Unsub {
+        id: String,
+        page: usize,
+    },
 }
 
 pub fn encode(cb: &UiCallback) -> String {
@@ -97,10 +110,13 @@ pub fn encode(cb: &UiCallback) -> String {
         UiCallback::HelpPlatform(id) => format!("ui:help:{id}"),
         UiCallback::Login(id) => format!("ui:login:{id}"),
         UiCallback::Set(id) => format!("ui:set:{id}"),
+        UiCallback::SetOpt { platform, key, val } => format!("ui:setv:{platform}:{key}:{val}"),
+        UiCallback::SetReset(id) => format!("ui:setr:{id}"),
         UiCallback::Logout(id) => format!("ui:logout:{id}"),
         UiCallback::CancelLogin => "ui:cancel".into(),
-        UiCallback::ToggleSub(id) => format!("ui:subt:{id}"),
-        UiCallback::Unsub(id) => format!("ui:subd:{id}"),
+        UiCallback::SubsPage(page) => format!("ui:subp:{page}"),
+        UiCallback::ToggleSub { id, page } => format!("ui:subt:{id}:{page}"),
+        UiCallback::Unsub { id, page } => format!("ui:subd:{id}:{page}"),
     }
 }
 
@@ -119,10 +135,42 @@ pub fn decode(data: &str) -> Option<UiCallback> {
         "help" => Some(UiCallback::HelpPlatform(id.into())),
         "login" => Some(UiCallback::Login(id.into())),
         "set" => Some(UiCallback::Set(id.into())),
+        "setv" => {
+            let (platform, kv) = id.split_once(':')?;
+            let (key, val) = kv.split_once(':')?;
+            if platform.is_empty() || key.is_empty() || val.is_empty() {
+                return None;
+            }
+            Some(UiCallback::SetOpt {
+                platform: platform.into(),
+                key: key.into(),
+                val: val.into(),
+            })
+        }
+        "setr" => Some(UiCallback::SetReset(id.into())),
         "logout" => Some(UiCallback::Logout(id.into())),
-        "subt" => Some(UiCallback::ToggleSub(id.into())),
-        "subd" => Some(UiCallback::Unsub(id.into())),
+        "subp" => id.parse::<usize>().ok().map(UiCallback::SubsPage),
+        "subt" => {
+            let (sub_id, page) = parse_sub_cb_target(id)?;
+            Some(UiCallback::ToggleSub { id: sub_id, page })
+        }
+        "subd" => {
+            let (sub_id, page) = parse_sub_cb_target(id)?;
+            Some(UiCallback::Unsub { id: sub_id, page })
+        }
         _ => None,
+    }
+}
+
+fn parse_sub_cb_target(raw: &str) -> Option<(String, usize)> {
+    if let Some((id, page_raw)) = raw.split_once(':') {
+        if id.is_empty() {
+            return None;
+        }
+        let page = page_raw.parse::<usize>().ok()?;
+        Some((id.to_string(), page))
+    } else {
+        (!raw.is_empty()).then(|| (raw.to_string(), 0))
     }
 }
 
@@ -223,17 +271,55 @@ mod tests {
             UiCallback::HelpPlatform("pixiv".into()),
             UiCallback::Login("pixiv".into()),
             UiCallback::Set("pixiv".into()),
+            UiCallback::SetOpt {
+                platform: "bilibili".into(),
+                key: "q".into(),
+                val: "1080".into(),
+            },
+            UiCallback::SetOpt {
+                platform: "pixiv".into(),
+                key: "ai".into(),
+                val: "~".into(),
+            },
+            UiCallback::SetReset("bilibili".into()),
             UiCallback::Logout("px".into()),
             UiCallback::CancelLogin,
-            UiCallback::ToggleSub("550e8400-e29b-41d4-a716-446655440000".into()),
-            UiCallback::Unsub("550e8400-e29b-41d4-a716-446655440000".into()),
+            UiCallback::SubsPage(0),
+            UiCallback::SubsPage(3),
+            UiCallback::ToggleSub {
+                id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                page: 2,
+            },
+            UiCallback::Unsub {
+                id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                page: 1,
+            },
         ];
         for cb in cases {
-            assert_eq!(decode(&encode(&cb)), Some(cb));
+            let encoded = encode(&cb);
+            assert!(encoded.len() <= 64, "callback over 64 bytes: {encoded}");
+            assert_eq!(decode(&encoded), Some(cb));
         }
+        // Legacy callback format without `:page` decodes to page 0.
+        assert_eq!(
+            decode("ui:subt:550e8400-e29b-41d4-a716-446655440000"),
+            Some(UiCallback::ToggleSub {
+                id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                page: 0,
+            })
+        );
+        assert_eq!(
+            decode("ui:subd:550e8400-e29b-41d4-a716-446655440000"),
+            Some(UiCallback::Unsub {
+                id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                page: 0,
+            })
+        );
         assert_eq!(decode("nope"), None);
         assert_eq!(decode("ui:other"), None);
         assert_eq!(decode("ui:help:"), None);
+        assert_eq!(decode("ui:setv:bilibili:q:"), None);
+        assert_eq!(decode("ui:subp:abc"), None);
         assert_eq!(encode(&UiCallback::HelpOverview), "ui:help");
         assert_eq!(encode(&UiCallback::CancelLogin), "ui:cancel");
         assert_eq!(

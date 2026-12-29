@@ -22,9 +22,9 @@ use sub::{list_subs, subscribe, unsubscribe};
 
 pub(crate) use account::logout_html;
 pub use help::{help_overview, help_platform, help_platform_page, usage_login};
-pub(crate) use set::set_view_page;
 pub use set::usage_set;
-pub(crate) use sub::{subs_page_index, subs_pages, subs_pages_from_list};
+pub(crate) use set::{apply_set_button, reset_set_layer, set_view_page};
+pub(crate) use sub::{subs_page_from_list, subs_page_index, subs_page_view};
 pub use sub::{usage_sub, usage_unsub};
 
 #[derive(BotCommands, Clone, Debug)]

@@ -85,6 +85,9 @@ pub struct Subscription {
     pub user_id: i64,
     pub extractor_id: String,
     pub source_ref: String,
+    /// Human-readable source title (uploader, artist, channel, or playlist),
+    /// populated and refreshed automatically when the feed is polled.
+    pub title: Option<String>,
     /// Inline `+`/`-` option text given to `/sub`, applied to every pushed item
     /// the same way as text sent next to a link.
     pub raw_args: String,

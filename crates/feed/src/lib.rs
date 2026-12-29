@@ -8,7 +8,7 @@
 use feedbot_core::repo::StoredCredentialMeta;
 use feedbot_core::{
     AuthProvider, CredentialStatus, ExtractCtx, ExtractError, ExtractRequest, Extractor,
-    ExtractorLookup, FeedEntry, FeedItemOrigin, Publisher, RequesterInfo, Scope, Store, StoreError,
+    ExtractorLookup, FeedItemOrigin, FeedPage, Publisher, RequesterInfo, Scope, Store, StoreError,
     Subscription, WorkEnqueue, load_subscription_options, split_option_tokens,
 };
 use futures_util::StreamExt;
@@ -59,8 +59,22 @@ pub struct FeedScheduler {
 /// Outcome of one subscription poll.
 enum Poll {
     /// First poll: seen set filled, nothing pushed.
-    Initialized(usize),
-    Pushed(usize),
+    Initialized {
+        entries: usize,
+        title: Option<String>,
+    },
+    Pushed {
+        queued: usize,
+        title: Option<String>,
+    },
+}
+
+impl Poll {
+    fn title(&self) -> Option<&str> {
+        match self {
+            Self::Initialized { title, .. } | Self::Pushed { title, .. } => title.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -194,10 +208,17 @@ impl FeedScheduler {
                     self.min_interval_secs(),
                 );
                 self.store
-                    .mark_ran(sub.id, Some(CURSOR_READY), next_due_at, 0, true)
+                    .mark_ran(
+                        sub.id,
+                        Some(CURSOR_READY),
+                        outcome.title(),
+                        next_due_at,
+                        0,
+                        true,
+                    )
                     .await?;
                 match outcome {
-                    Poll::Initialized(n) => {
+                    Poll::Initialized { entries: n, .. } => {
                         info!(
                             sub = %sub.id,
                             extractor = %sub.extractor_id,
@@ -206,7 +227,7 @@ impl FeedScheduler {
                             "initialized subscription"
                         );
                     }
-                    Poll::Pushed(0) => {
+                    Poll::Pushed { queued: 0, .. } => {
                         debug!(
                             sub = %sub.id,
                             extractor = %sub.extractor_id,
@@ -214,7 +235,7 @@ impl FeedScheduler {
                             "no new subscription entries"
                         );
                     }
-                    Poll::Pushed(n) => {
+                    Poll::Pushed { queued: n, .. } => {
                         info!(
                             sub = %sub.id,
                             extractor = %sub.extractor_id,
@@ -241,6 +262,7 @@ impl FeedScheduler {
                     .mark_ran(
                         sub.id,
                         sub.cursor.as_deref(),
+                        None,
                         next_due_at,
                         sub.fail_count,
                         true,
@@ -259,9 +281,12 @@ impl FeedScheduler {
             .extractors
             .by_id(&sub.extractor_id)
             .ok_or(PollError::NoExtractor)?;
-        let entries = self.fetch(extractor.as_ref(), sub, url).await?;
+        let FeedPage { title, entries } = self.fetch(extractor.as_ref(), sub, url).await?;
+        let title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         if !self.store.subscription_exists(sub.id).await? {
-            return Ok(Poll::Pushed(0));
+            return Ok(Poll::Pushed { queued: 0, title });
         }
 
         // `cursor` is only set after the first successful poll.
@@ -279,7 +304,10 @@ impl FeedScheduler {
             for entry in &unseen {
                 self.store.insert_if_new(sub.id, &entry.key).await?;
             }
-            return Ok(Poll::Initialized(unseen.len()));
+            return Ok(Poll::Initialized {
+                entries: unseen.len(),
+                title,
+            });
         }
         // Entries arrive newest first; push the newest few, oldest of them first.
         let push_limit = self.settings.push_limit.max(1);
@@ -314,7 +342,10 @@ impl FeedScheduler {
         for entry in &overflow {
             self.store.insert_if_new(sub.id, &entry.key).await?;
         }
-        Ok(Poll::Pushed(unseen.len()))
+        Ok(Poll::Pushed {
+            queued: unseen.len(),
+            title,
+        })
     }
 
     async fn fetch(
@@ -322,7 +353,7 @@ impl FeedScheduler {
         extractor: &dyn Extractor,
         sub: &Subscription,
         url: url::Url,
-    ) -> Result<Vec<FeedEntry>, PollError> {
+    ) -> Result<FeedPage, PollError> {
         let saved = load_subscription_options(
             self.store.as_ref(),
             extractor.id(),
@@ -344,10 +375,13 @@ impl FeedScheduler {
                 chat_id: sub.chat_id,
             },
         };
-        tokio::time::timeout(self.settings.poll_timeout, extractor.feed(&self.ctx, &req))
-            .await
-            .map_err(|_| PollError::Timeout)?
-            .map_err(PollError::from)
+        tokio::time::timeout(
+            self.settings.poll_timeout,
+            extractor.feed_page(&self.ctx, &req),
+        )
+        .await
+        .map_err(|_| PollError::Timeout)?
+        .map_err(PollError::from)
     }
 
     /// Re-verify a stored credential after `AuthRequired` so `/accounts` stays
@@ -387,7 +421,14 @@ impl FeedScheduler {
                     )
                     .await?;
                 self.store
-                    .mark_ran(sub.id, sub.cursor.as_deref(), now, sub.fail_count, true)
+                    .mark_ran(
+                        sub.id,
+                        sub.cursor.as_deref(),
+                        None,
+                        now,
+                        sub.fail_count,
+                        true,
+                    )
                     .await?;
                 return Ok(());
             }
@@ -410,7 +451,14 @@ impl FeedScheduler {
                     .is_some()
             {
                 self.store
-                    .mark_ran(sub.id, sub.cursor.as_deref(), now, sub.fail_count, true)
+                    .mark_ran(
+                        sub.id,
+                        sub.cursor.as_deref(),
+                        None,
+                        now,
+                        sub.fail_count,
+                        true,
+                    )
                     .await?;
                 return Ok(());
             }
@@ -460,6 +508,7 @@ impl FeedScheduler {
             .mark_ran(
                 sub.id,
                 sub.cursor.as_deref(),
+                None,
                 next_due_at,
                 fail_count,
                 enabled,
@@ -660,9 +709,9 @@ fn next_due(now: OffsetDateTime, secs: i64, min_secs: i64) -> OffsetDateTime {
 mod tests {
     use super::*;
     use feedbot_core::{
-        HttpClient, HttpRequest, HttpResponse, MediaError, OptionDef, OptionKind, OptionSpec,
-        OptionValue, OptionValues, PublishError, SeenRepo, SettingsRepo, SubscriptionRepo, Ytdlp,
-        YtdlpSpec,
+        FeedEntry, HttpClient, HttpRequest, HttpResponse, MediaError, OptionDef, OptionKind,
+        OptionSpec, OptionValue, OptionValues, PublishError, SeenRepo, SettingsRepo,
+        SubscriptionRepo, Ytdlp, YtdlpSpec,
     };
     use feedbot_store::SqliteStore;
     use serde_json::Value;
@@ -694,6 +743,7 @@ mod tests {
 
     struct FakeExtractor {
         source: Mutex<Source>,
+        title: Mutex<Option<String>>,
         last_options: Mutex<Option<OptionValues>>,
     }
 
@@ -715,6 +765,15 @@ mod tests {
         }
         fn options(&self) -> &'static OptionSpec {
             &FAKE_SPEC
+        }
+        async fn feed_page(
+            &self,
+            ctx: &ExtractCtx,
+            req: &ExtractRequest,
+        ) -> Result<FeedPage, ExtractError> {
+            let entries = self.feed(ctx, req).await?;
+            let title = self.title.lock().unwrap().clone();
+            Ok(FeedPage { title, entries })
         }
         async fn feed(
             &self,
@@ -836,6 +895,7 @@ mod tests {
             );
             let source = Arc::new(FakeExtractor {
                 source: Mutex::new(Source::Entries(Vec::new())),
+                title: Mutex::new(None),
                 last_options: Mutex::new(None),
             });
             let queue = Arc::new(FakeQueue {
@@ -868,6 +928,7 @@ mod tests {
                 user_id: USER,
                 extractor_id: "fake".into(),
                 source_ref: "https://example.com/feed".into(),
+                title: None,
                 raw_args: String::new(),
                 cursor: None,
                 interval_secs: 3600,
@@ -902,7 +963,14 @@ mod tests {
             let s = self.state().await;
             let past = OffsetDateTime::now_utc() - TimeDuration::seconds(1);
             self.store
-                .mark_ran(s.id, s.cursor.as_deref(), past, s.fail_count, s.enabled)
+                .mark_ran(
+                    s.id,
+                    s.cursor.as_deref(),
+                    None,
+                    past,
+                    s.fail_count,
+                    s.enabled,
+                )
                 .await
                 .unwrap();
             self.scheduler.poll_due().await.unwrap();
@@ -1067,5 +1135,19 @@ mod tests {
         let due = h.state().await.next_due_at;
         assert!(due >= before + TimeDuration::seconds(44));
         assert!(due <= before + TimeDuration::seconds(60));
+    }
+
+    #[tokio::test]
+    async fn poll_syncs_and_preserves_subscription_title() {
+        let h = Harness::new(10, 8).await;
+        *h.source.title.lock().unwrap() = Some("  某UP主  ".into());
+        h.set_source(Source::Entries(vec![1]));
+        h.tick().await;
+        assert_eq!(h.state().await.title.as_deref(), Some("某UP主"));
+
+        // Transient failure must not wipe out the known title.
+        h.set_source(Source::Broken);
+        h.tick().await;
+        assert_eq!(h.state().await.title.as_deref(), Some("某UP主"));
     }
 }

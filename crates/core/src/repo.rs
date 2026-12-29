@@ -63,6 +63,7 @@ pub trait SubscriptionRepo: Send + Sync {
         &self,
         id: Uuid,
         cursor: Option<&str>,
+        title: Option<&str>,
         next_due_at: OffsetDateTime,
         fail_count: i32,
         enabled: bool,
