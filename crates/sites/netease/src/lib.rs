@@ -132,6 +132,19 @@ impl Extractor for NeteaseExtractor {
         }
         is_netease_host(host) && parse_kind_and_id(url).is_some()
     }
+    fn rewrite_url(&self, url: &Url) -> Option<Url> {
+        if !is_netease_host(url.host_str().unwrap_or("")) {
+            return None;
+        }
+        let (kind, id) = parse_kind_and_id(url)?;
+        let route = match kind {
+            NeteaseKind::Song => "song",
+            NeteaseKind::Mv => "mv",
+            NeteaseKind::Album => "album",
+            NeteaseKind::Playlist => "playlist",
+        };
+        Url::parse(&format!("https://music.163.com/{route}?id={id}")).ok()
+    }
     fn present(&self) -> Present {
         Present::Clip { origin: "原片" }
     }
@@ -147,6 +160,11 @@ impl Extractor for NeteaseExtractor {
                 parse_kind_and_id(url),
                 Some((NeteaseKind::Album | NeteaseKind::Playlist, _))
             )
+    }
+    fn rewrite_feed_url(&self, url: &Url) -> Option<Url> {
+        self.feed_matches(url)
+            .then(|| self.rewrite_url(url))
+            .flatten()
     }
 
     async fn feed(

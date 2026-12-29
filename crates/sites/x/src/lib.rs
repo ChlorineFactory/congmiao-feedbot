@@ -143,6 +143,10 @@ impl Extractor for XExtractor {
     fn feed_matches(&self, url: &Url) -> bool {
         parse_profile(url).is_some()
     }
+    fn rewrite_feed_url(&self, url: &Url) -> Option<Url> {
+        let name = parse_profile(url)?;
+        Url::parse(&format!("https://x.com/{}", name.to_ascii_lowercase())).ok()
+    }
     fn feed_requires_login(&self) -> bool {
         true
     }

@@ -118,6 +118,21 @@ impl ExtractorRegistry {
         normalize::canonicalize(url, &self.extractors)
     }
 
+    /// Canonical form of a subscribable source URL: applies [`Self::canonicalize`]
+    /// and the owning site's [`Extractor::rewrite_feed_url`] so equivalent feed
+    /// URLs map to one `source_ref`.
+    pub fn canonicalize_feed(&self, url: &Url) -> Url {
+        let canonical = self.canonicalize(url);
+        self.extractors
+            .iter()
+            .find(|e| e.feed_matches(&canonical) || e.feed_matches(url))
+            .and_then(|e| {
+                e.rewrite_feed_url(&canonical)
+                    .or_else(|| e.rewrite_feed_url(url))
+            })
+            .unwrap_or(canonical)
+    }
+
     pub fn match_url(&self, url: &Url) -> Option<Arc<dyn Extractor>> {
         if !matches!(url.scheme(), "http" | "https") {
             return None;
@@ -264,5 +279,62 @@ mod tests {
                 .match_feed(&Url::parse("file://x.com/jack").unwrap())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn canonicalize_feed_unifies_equivalent_source_urls() {
+        let registry = ExtractorRegistry::builtin();
+        let feed = |s: &str| {
+            registry
+                .canonicalize_feed(&Url::parse(s).unwrap())
+                .to_string()
+        };
+
+        for bili in [
+            "https://space.bilibili.com/2",
+            "https://space.bilibili.com/2/",
+            "https://space.bilibili.com/2/dynamic",
+            "https://m.bilibili.com/space/2",
+            "https://www.bilibili.com/space/2",
+        ] {
+            assert_eq!(feed(bili), "https://space.bilibili.com/2", "{bili}");
+        }
+        for bili_v in [
+            "https://space.bilibili.com/2/video",
+            "https://space.bilibili.com/2/upload/video",
+        ] {
+            assert_eq!(
+                feed(bili_v),
+                "https://space.bilibili.com/2/video",
+                "{bili_v}"
+            );
+        }
+        for x in [
+            "https://x.com/Jack",
+            "https://x.com/jack/",
+            "https://twitter.com/Jack/media",
+        ] {
+            assert_eq!(feed(x), "https://x.com/jack", "{x}");
+        }
+        for yt in [
+            "https://youtube.com/@Jawed",
+            "https://www.youtube.com/@jawed/videos",
+        ] {
+            assert_eq!(feed(yt), "https://www.youtube.com/@jawed/videos", "{yt}");
+        }
+        for px in [
+            "https://www.pixiv.net/users/9",
+            "https://pixiv.net/en/users/9/",
+            "https://www.pixiv.net/member.php?id=9",
+        ] {
+            assert_eq!(feed(px), "https://pixiv.net/users/9", "{px}");
+        }
+        for ncm in [
+            "https://music.163.com/#/playlist?id=9&userid=1",
+            "https://music.163.com/playlist?id=9",
+            "https://y.music.163.com/m/playlist?id=9",
+        ] {
+            assert_eq!(feed(ncm), "https://music.163.com/playlist?id=9", "{ncm}");
+        }
     }
 }

@@ -103,6 +103,9 @@ impl Extractor for YoutubeExtractor {
     fn feed_matches(&self, url: &Url) -> bool {
         is_youtube_host(url) && feed_url(url).is_some()
     }
+    fn rewrite_feed_url(&self, url: &Url) -> Option<Url> {
+        is_youtube_host(url).then(|| feed_url(url)).flatten()
+    }
 
     async fn feed(
         &self,
@@ -409,9 +412,11 @@ fn feed_url(url: &Url) -> Option<Url> {
             Some(out)
         }
         [handle] | [handle, "videos"] if handle.starts_with('@') && handle.len() > 1 => {
+            let handle = handle.to_ascii_lowercase();
             Url::parse(&format!("https://www.youtube.com/{handle}/videos")).ok()
         }
         [handle, "streams"] if handle.starts_with('@') && handle.len() > 1 => {
+            let handle = handle.to_ascii_lowercase();
             Url::parse(&format!("https://www.youtube.com/{handle}/streams")).ok()
         }
         ["channel" | "c" | "user", name] | ["channel" | "c" | "user", name, "videos"]

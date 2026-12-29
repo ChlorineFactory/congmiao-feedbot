@@ -104,6 +104,13 @@ impl Extractor for PixivExtractor {
     fn feed_matches(&self, url: &Url) -> bool {
         is_pixiv_host(url) && parse_user_id(url).is_some()
     }
+    fn rewrite_feed_url(&self, url: &Url) -> Option<Url> {
+        if !is_pixiv_host(url) {
+            return None;
+        }
+        let id = parse_user_id(url)?;
+        Url::parse(&format!("https://pixiv.net/users/{id}")).ok()
+    }
 
     async fn feed(
         &self,
