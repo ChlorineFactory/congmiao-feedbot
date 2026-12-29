@@ -7,6 +7,7 @@ use url::Url;
 use feedbot_bilibili::{BilibiliEndpoints, BilibiliExtractor};
 use feedbot_netease::{NeteaseEndpoints, NeteaseExtractor};
 use feedbot_pixiv::PixivExtractor;
+use feedbot_rss::RssExtractor;
 use feedbot_site_common::NoYtdlp;
 use feedbot_x::{XExtractor, XQueryIds};
 use feedbot_youtube::YoutubeExtractor;
@@ -62,6 +63,7 @@ impl ExtractorRegistry {
                 sites.max_upload_bytes,
             )),
             Arc::new(NeteaseExtractor::new(sites.netease, sites.http)),
+            Arc::new(RssExtractor::new()),
         ];
         extractors.sort_by_key(|e| std::cmp::Reverse(e.priority()));
         let mut alias_index = BTreeMap::new();
@@ -336,5 +338,73 @@ mod tests {
         ] {
             assert_eq!(feed(ncm), "https://music.163.com/playlist?id=9", "{ncm}");
         }
+    }
+
+    #[tokio::test]
+    async fn rss_routes_media_links_to_native_sites_and_keeps_chat_links_quiet() {
+        use feedbot_core::options::OptionValues;
+        use feedbot_site_common::testing::{FakeHttp, request};
+
+        let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0">
+          <channel>
+            <title>聚合源</title>
+            <item>
+              <guid>1</guid>
+              <title>B站视频</title>
+              <link>https://www.bilibili.com/video/BV1xx411c7mD</link>
+            </item>
+            <item>
+              <guid>2</guid>
+              <title>独立博客文章</title>
+              <link>https://blog.example.com/posts/hello</link>
+            </item>
+          </channel>
+        </rss>"#;
+
+        let http = Arc::new(FakeHttp::new().status("blog.example.com/feed.xml", 200, rss_xml));
+        let registry = ExtractorRegistry::with_sites(ExtractorSites {
+            http: http.clone(),
+            ytdlp: Arc::new(NoYtdlp),
+            bilibili: BilibiliEndpoints::default(),
+            netease: NeteaseEndpoints::default(),
+            x: XQueryIds::default(),
+            max_upload_bytes: None,
+        });
+
+        let feed_url = Url::parse("https://blog.example.com/feed.xml").unwrap();
+        let rss_ext = registry.match_feed(&feed_url).unwrap();
+        assert_eq!(rss_ext.id(), "rss");
+
+        // Before polling, arbitrary blog links never match in group chats.
+        let blog_post = Url::parse("https://blog.example.com/posts/hello").unwrap();
+        assert!(registry.match_url(&blog_post).is_none());
+
+        let page = rss_ext
+            .feed_page(
+                &http.ctx(),
+                &request("rss", feed_url.as_str(), OptionValues::new(), None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.title.as_deref(), Some("聚合源"));
+        assert_eq!(page.entries.len(), 2);
+
+        // Polled item pointing to Bilibili routes to Bilibili (priority 50 > -100).
+        assert_eq!(
+            registry.match_url(&page.entries[0].url).map(|e| e.id()),
+            Some("bilibili")
+        );
+        // Polled item pointing to an ordinary blog post routes to RSS.
+        assert_eq!(
+            registry.match_url(&page.entries[1].url).map(|e| e.id()),
+            Some("rss")
+        );
+        // Unrelated blog links still return None.
+        assert!(
+            registry
+                .match_url(&Url::parse("https://blog.example.com/posts/unpolled").unwrap())
+                .is_none()
+        );
     }
 }

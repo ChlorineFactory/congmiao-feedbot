@@ -138,20 +138,20 @@ export FEEDBOT__TELEGRAPH__ACCESS_TOKEN=...
 - `/accounts` — view global login status in groups and private chats. In private, it also shows your saved personal logins and offers buttons to log out
 - `/logout` — in a private chat, choose one of your saved personal logins to remove. Use `/logout <platform>` to remove it directly
 - `/login <platform> global` / `/logout <platform> global` — in a private chat, operators listed in `telegram.admin_ids` manage the shared fallback credential
-- `/set pixiv +q:original` — default options. In a private chat this sets your personal defaults; in a group it sets the group default (group admins only). Personal defaults win over group defaults; `-q` clears a value
-- `/sub <link> [+options]` — subscribe the current chat to a user page / channel / playlist. The first poll only records existing items; afterwards new items are pushed through the normal link pipeline with the given options. In groups only admins can `/sub` / `/unsub`
-  - Subscribable: Pixiv user pages, YouTube channels / playlists, NetEase playlists / albums, Bilibili spaces (`space.bilibili.com/{uid}` for all dynamics, `/{uid}/video` for uploads only; video dynamics are pushed as the video), X profiles (`x.com/{user}` or `/{user}/media`: the user's own posts with media, no retweets; requires `/login x` by the subscriber first, and polls use that login)
-- `/subs` / `/unsub <id>` — list / toggle / remove subscriptions of this chat (supports inline buttons and re-enabling disabled subscriptions via `/sub`)
+- `/set <platform> [+options]` — view or edit default options. Sending `/set <platform>` opens an interactive inline-button panel to toggle `Enum` / `Flag` defaults or reset overrides; in a private chat this sets your personal defaults, and in a group it sets the group default (group admins only). Personal defaults win over group defaults; `-q` clears a value
+- `/sub <link> [+options]` — subscribe the current chat to a user page / channel / playlist / RSS or Atom feed. The first poll syncs the human-readable source title and records existing items; afterwards new items are pushed through the normal link pipeline with the given options. In groups only admins can `/sub` / `/unsub`
+  - Subscribable: Pixiv user pages (supports `-ai` / `-r18` filters), YouTube channels / `/shorts` / `/streams` / playlists, NetEase playlists / albums, Bilibili spaces (`space.bilibili.com/{uid}` for all dynamics with optional `-live` / `-fw` filters, `/{uid}/video` for uploads only; video dynamics are pushed as the video, live broadcast dynamics as the live room), X profiles (`x.com/{user}` or `/{user}/media`: the user's own posts with media, no retweets; requires `/login x` by the subscriber first, and polls use that login), and generic **RSS 2.0 / Atom** feeds (`example.com/feed.xml`, `/rss`, GitHub `releases.atom`, RSSHub routes; feed items linking to Pixiv/X/YouTube/Bilibili/NetEase automatically dispatch to the native platform extractor)
+- `/subs` / `/unsub <#index | short-id | uuid | link>` — single-message paginated subscription list showing source titles, short IDs, options, and inline toggle/unsubscribe/page buttons; `/unsub` accepts `#1` / `1`, 4+ char short UUID prefix, full UUID, or the source URL
 - `/status` — show active Telegram Bot API service, effective upload limit, queue depth, and chat subscription counts
-- `/cancel` — leave a pending login and cancel your queued or running jobs
-- Send a Pixiv, X, YouTube, Bilibili, or NetEase link to extract:
-  - `https://www.pixiv.net/artworks/...`
-  - `https://x.com/{user}/status/{id}` — media posts and text-only posts
-  - `https://youtube.com/watch?v=...` / `https://youtu.be/{id}` — video (`+q:1080|720|480`)
-  - `https://music.youtube.com/watch?v=...` — audio with cover
-  - live streams send the cover image; ended VODs send video
-  - Bilibili `BV`/`AV` / bangumi / live cover / opus / audio / column (`+q:1080|720|480`)
-  - NetEase song (audio + cover), MV, album/playlist cover + track list
+- `/cancel` — leave a pending login and cancel your queued or running jobs in the current chat
+- Send a Pixiv, X, YouTube, Bilibili, or NetEase link to extract (common options across platforms: `+sp` spoiler, `+silent` quiet delivery, `+doc` lossless original image file on Pixiv/X/Bilibili, `+a` audio-only `.m4a` on YouTube/Bilibili):
+  - `https://www.pixiv.net/artworks/...` (`+q:original|regular`, `+p:1-5`, `+doc`, `-ai`, `-r18`)
+  - `https://x.com/{user}/status/{id}` (plus `fxtwitter.com` / `vxtwitter.com` / `fixupx.com` / `fixvx.com`) — media posts, Quote Tweets, `t.co` link expansion, and text-only posts (`+p:1-3`, `+doc`)
+  - `https://youtube.com/watch?v=...` / `https://youtube.com/shorts/{id}` / `https://youtu.be/{id}` — video or Shorts (`+q:1080|720|480`, `+a`)
+  - `https://music.youtube.com/watch?v=...` — audio with performer, duration, and cover
+  - live streams send the cover image with live status; ended VODs send video
+  - Bilibili `BV`/`AV` (supports `?p=N` and `+p:1-3` multi-part selection, `+q:1080|720|480`, `+a` DASH audio) / bangumi / live cover / opus & dynamics (`+p:1-5`, `+doc`) / audio / column
+  - NetEase song (audio + performer + duration + cover), MV, album/playlist cover + track list
 
 In groups the bot only reacts to links it can handle. Each user may submit
 `limits.per_user_per_minute` links per minute.

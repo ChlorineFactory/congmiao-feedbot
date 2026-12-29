@@ -69,6 +69,7 @@ feedbot-site-common = { path = "crates/sites/common" }
 feedbot-bilibili = { path = "crates/sites/bilibili" }
 feedbot-netease = { path = "crates/sites/netease" }
 feedbot-pixiv = { path = "crates/sites/pixiv" }
+feedbot-rss = { path = "crates/sites/rss" }
 feedbot-x = { path = "crates/sites/x" }
 feedbot-youtube = { path = "crates/sites/youtube" }
 

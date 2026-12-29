@@ -861,12 +861,14 @@ dependencies = [
  "feedbot-core",
  "feedbot-netease",
  "feedbot-pixiv",
+ "feedbot-rss",
  "feedbot-site-common",
  "feedbot-x",
  "feedbot-youtube",
  "http",
  "reqwest",
  "strsim",
+ "tokio",
  "url",
 ]
 
@@ -933,6 +935,19 @@ dependencies = [
  "http",
  "serde",
  "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "feedbot-rss"
+version = "2.2.2"
+dependencies = [
+ "async-trait",
+ "feedbot-core",
+ "feedbot-site-common",
+ "http",
+ "indexmap 2.14.1",
  "tokio",
  "url",
 ]

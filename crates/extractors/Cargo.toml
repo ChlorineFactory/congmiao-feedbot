@@ -12,6 +12,7 @@ feedbot-bilibili.workspace = true
 feedbot-core.workspace = true
 feedbot-netease.workspace = true
 feedbot-pixiv.workspace = true
+feedbot-rss.workspace = true
 feedbot-site-common.workspace = true
 feedbot-x.workspace = true
 feedbot-youtube.workspace = true
@@ -19,3 +20,7 @@ http.workspace = true
 reqwest.workspace = true
 strsim.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+feedbot-site-common = { workspace = true, features = ["testing"] }
+tokio.workspace = true
